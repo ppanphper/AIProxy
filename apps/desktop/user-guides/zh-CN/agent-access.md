@@ -90,6 +90,12 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 - 添加 **自定义敏感字段名**，补充需要脱敏的消息头、查询参数或 JSON 字段；输入后按 Enter。
 - 调整 **单页最大会话数** 与 **消息体分块上限**，限制单次返回的数据量。
 
+### 连续查询和等待新会话
+
+使用 `search_sessions` 查看历史结果后，可把 `meta.watermark` 传给 `wait_for_sessions` 的 `afterWatermark`，沿用相同的筛选条件。等待按会话完成顺序返回结果，把返回的水位传给下一轮即可继续。可用 `minCount` 设置希望等到的数量，用 `limit` 控制单次最多返回多少条。超时可能带部分结果，空结果保留起始水位。
+
+收到 `cursorCompatibility=legacyReplay` 时，表明旧水位触发了保留历史的补查。按 `sessionId` 去重，并使用结果中的新版水位继续。若等待提示数据库需要升级，打开新版 AIProxy 桌面应用完成迁移。
+
 ### 按需读取大 JSON
 
 当 Agent 已经知道目标字段时，应使用 `get_session_body` 的 `jsonPaths`（例如 `$.preferences.local_premade_wizard_config_rc`），而不是分页读取完整消息体。JSON 字段提取采用流式扫描：单个消息体最多扫描 64 MiB，批量字段读取总预算为 256 MiB，但默认只返回目标字段。
@@ -98,6 +104,14 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 - 需要继续下钻时，根据 `valueSummary.keys[].name` 拼接更具体的 `jsonPaths`，不要为了发现或读取已知字段而分页完整消息体。
 - `textQuery` 对 JSON 消息体使用流式脱敏与分块搜索，上限为 16 MiB；超过上限时会明确提示改用 `jsonPaths` 读取目标字段。大消息体的文本搜索应与字段提取拆成不同调用。
 - 单路径最多返回 256 个匹配；超限时保留已有结果并标记 `resultLimit`。单次字段载荷超过 960 KiB 时，未保存的路径带 `omittedByResultLimit=true`，应拆成更小的 `jsonPaths` 调用。`decodedSizeBytes` 是完整消息体大小，`returnedBytes` 与 `viewSizeBytes` 只描述本次提取结果。
+
+## 按 JSON 字段搜索会话
+
+用 `search_session_fields` 在已完成的会话中筛查请求或响应 JSON。先用 `filter` 缩小主机、接口或时间范围。未指定时间时默认最近 10 分钟。
+
+- 知道字段名时，用 `target={"key":"hide_user_name"}` 查出具体路径。知道结构时，用 `target={"jsonPath":"$.data[*].hide_user_name"}` 限定位置。
+- `condition={"operator":"exists"}` 查找可见字段。`condition={"operator":"equals","value":0}` 匹配数字 0，字符串 `"0"` 需传字符串。工具需要 `readSessions` 和 `readBodies`，敏感字段和被脱敏的值均不会参与匹配。
+- 每页最多扫描 100 个候选会话、256 MiB 解码内容，单个消息体上限为 64 MiB。若 `scan.hasMore=true`，即使本页没有匹配，也可传入 `meta.nextCursor` 继续相同查询。续查沿用首次查询的时间范围和完成水位，新完成的会话需重新查询。
 
 ## 控制权限
 
@@ -188,7 +202,17 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 - 改写重定向只能指向规则匹配主机上的 HTTP/S URL。跨主机重定向返回 `FEATURE_NOT_AVAILABLE`；即使开启“映射到其他主机”也不能绕过。
 - 首版 `Map Remote`、DNS、脚本、弱网预设 / 规则、断点、弱网 activation、global scope、跨主机重定向和跨主机映射写入均返回 `FEATURE_NOT_AVAILABLE`。
 
-推荐由 Agent 按以下顺序完成任务：
+#### 从抓包创建临时 JSON 改写
+
+有包含目标字段的抓包时，可以让 Agent 使用 `create_session_json_rewrite`。例如，指定会话 ID、字段 `hide_user_name` 和数字 `1`。这个工具需要 **读取响应体**（`readBodies`）和 **管理自动化**（`manageAutomation`）权限。默认只预览，创建时指定 `mode=create` 并提供重试可复用的 `idempotencyKey`。规则默认生效 10 分钟。
+
+匹配范围来自抓包请求，包含主机、端口、路径、HTTP 方法及可识别的路由参数。字段同名或匹配范围有歧义时，Agent 会收到候选路径或待选参数。若当前匹配流量走 HTTP/2，工具会提示响应体改写会被跳过，并报告工作区保存值和运行值。需要切换时，在工作区设置中关闭 HTTP/2 并重新启动抓包，再申请创建。
+
+`active` 表示规则已加载。让 Agent 使用 `wait_for_session_json_rewrite`，传入本次创建返回的 `changeId`，然后在真实客户端重新打开对应页面。工具要求读取会话、读取响应体和管理自动化权限。它会在最多 30 秒内检查目标规则追踪和响应字段，返回已验证、跳过、值或追踪不符、超时或规则过期。证据记录可通过 `get_automation_change` 查看。要继续检查后续请求，可以传回验证结果中的 `watermark`。
+
+需要继续调试时，使用 `extend_session_json_rewrite`，传入 `ruleId`、增加的秒数和重试时复用的 `idempotencyKey`。工具要求管理自动化权限。有效规则从原到期时间向后延长，剩余有效期最多一小时。到期的规则重新通过预检后，从新的激活时间计时，并继续使用原规则 ID。
+
+其他自动化计划按以下顺序执行：
 
 1. `list_automation_resources` / `get_automation_resource` 读取资源、所有权与当前版本。
 2. `validate_automation_plan` 生成 `planHash`、`scopeHash`、冲突摘要与 warning，不写库、不改运行时。
