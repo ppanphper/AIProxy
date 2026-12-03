@@ -90,12 +90,12 @@ pub use breakpoints::{
 pub use context::{ProxyConfig, ProxyManagers};
 pub use error::ProxyError;
 pub use rules::{
-    evaluate_offline, paired_rule_managers, read_json_field, script_decoders_for,
-    session_rewrite_url_matches, set_json_path_from_str, supports_response_body_rewrite,
-    validate_json_field_path, DnsManager, DnsMappingRule, MapManager, MapRule, MapTrace,
-    OfflineEvaluationInput, OfflineEvaluationResult, OfflineHeader, OfflineRequestInput,
-    OfflineResponseInput, RewriteManager, RewriteRule, RewriteRuleMatch, RewriteTrace,
-    RewriteTraceEntry, ThrottleManager, ThrottleProfileData, ThrottleRuleData,
+    evaluate_offline, json_field_paths_overlap, paired_rule_managers, read_json_field,
+    script_decoders_for, session_rewrite_url_matches, set_json_path_from_str,
+    supports_response_body_rewrite, validate_json_field_path, DnsManager, DnsMappingRule,
+    MapManager, MapRule, MapTrace, OfflineEvaluationInput, OfflineEvaluationResult, OfflineHeader,
+    OfflineRequestInput, OfflineResponseInput, RewriteManager, RewriteRule, RewriteRuleMatch,
+    RewriteTrace, RewriteTraceEntry, ThrottleManager, ThrottleProfileData, ThrottleRuleData,
     ThrottleRuntimeStats, ThrottleTrace, SESSION_REWRITE_MATCH_TYPE,
 };
 pub use server::{send_direct_request, send_direct_request_bytes, start_proxy_server};
