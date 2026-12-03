@@ -76,11 +76,11 @@ mod ws_upgrade;
 mod tests;
 
 pub use aiproxy_rule_engine::{
-    compile_script_match, compile_script_rule, execute_request_hook, execute_response_hook,
-    CompiledScriptRule, ScriptEntrypoints, ScriptHeader, ScriptHookPayload, ScriptLogLevel,
-    ScriptManager, ScriptRequest, ScriptResponse, ScriptResponseOverride, ScriptRule,
-    ScriptRuleLanguage, ScriptRuleMatch, ScriptRuleSourceType, ScriptRunEntry, ScriptRunEntryKind,
-    ScriptRunOutcome, ScriptSessionInfo, ScriptTrace, ScriptTraceStage,
+    compile_script_rule, execute_request_hook, execute_response_hook, CompiledScriptRule,
+    ScriptEntrypoints, ScriptHeader, ScriptHookPayload, ScriptLogLevel, ScriptManager,
+    ScriptRequest, ScriptResponse, ScriptResponseOverride, ScriptRule, ScriptRuleLanguage,
+    ScriptRuleMatch, ScriptRuleSourceType, ScriptRunEntry, ScriptRunEntryKind, ScriptRunOutcome,
+    ScriptSessionInfo, ScriptTrace, ScriptTraceStage,
 };
 pub use breakpoints::{
     BreakpointActionKind, BreakpointEventEmitter, BreakpointHit, BreakpointManager,
@@ -91,11 +91,11 @@ pub use context::{ProxyConfig, ProxyManagers};
 pub use error::ProxyError;
 pub use rules::{
     evaluate_offline, json_field_paths_overlap, paired_rule_managers, read_json_field,
-    script_decoders_for, session_rewrite_url_matches, set_json_path_from_str,
-    supports_response_body_rewrite, validate_json_field_path, DnsManager, DnsMappingRule,
-    MapManager, MapRule, MapTrace, OfflineEvaluationInput, OfflineEvaluationResult, OfflineHeader,
-    OfflineRequestInput, OfflineResponseInput, RewriteManager, RewriteRule, RewriteRuleMatch,
-    RewriteTrace, RewriteTraceEntry, ThrottleManager, ThrottleProfileData, ThrottleRuleData,
+    session_rewrite_url_matches, set_json_path_from_str, supports_response_body_rewrite,
+    validate_json_field_path, DnsManager, DnsMappingRule, MapManager, MapRule, MapTrace,
+    OfflineEvaluationInput, OfflineEvaluationResult, OfflineHeader, OfflineRequestInput,
+    OfflineResponseInput, RewriteManager, RewriteRule, RewriteRuleMatch, RewriteTrace,
+    RewriteTraceEntry, ThrottleManager, ThrottleProfileData, ThrottleRuleData,
     ThrottleRuntimeStats, ThrottleTrace, SESSION_REWRITE_MATCH_TYPE,
 };
 pub use server::{send_direct_request, send_direct_request_bytes, start_proxy_server};
@@ -115,6 +115,11 @@ pub use ws::{
     global_ws_registry, WsConnectionRegistry, WsConnectionStatus, WsDirection, WsInjectRequest,
     WsMessageData, WsOpcode,
 };
+
+// master-ext re-exports, kept out of the upstream lists above so upstream
+// additions to those lists merge without conflicts.
+pub use aiproxy_rule_engine::compile_script_match;
+pub use rules::script_decoders_for;
 
 #[cfg(test)]
 pub(crate) use timeouts::override_timeout_for_test;

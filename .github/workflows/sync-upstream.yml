@@ -1,0 +1,62 @@
+# Fork-only: master-ext follows upstream releases. Once a day, merge the latest
+# upstream release into master-ext on a sync/upstream-<tag> branch and open a
+# PR; CI runs on that PR. When the merge conflicts, the PR points at the
+# release commit and lists the conflicting files.
+#
+# Requirements:
+# - This file must be on the repository's default branch; scheduled workflows
+#   only run there.
+# - The SYNC_UPSTREAM_TOKEN secret holds a fine-grained personal access token
+#   for this repository with Contents, Pull requests and Workflows read/write.
+#   Pull requests opened with GITHUB_TOKEN do not trigger CI the normal way.
+name: Sync upstream release
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to merge (defaults to the latest release)
+        required: false
+      dry_run:
+        description: Report the merge result without pushing or opening a PR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+
+jobs:
+  sync:
+    name: Sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check token
+        env:
+          SYNC_UPSTREAM_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
+        run: |
+          if [ -z "$SYNC_UPSTREAM_TOKEN" ]; then
+            echo "::error::Set the SYNC_UPSTREAM_TOKEN secret (see the comment at the top of this workflow)."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: master-ext
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
+
+      - name: Merge latest upstream release
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          .github/scripts/sync-upstream-release.sh
