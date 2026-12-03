@@ -232,7 +232,7 @@ jobs:
           const fs = require("node:fs");
           const path = require("node:path");
 
-          const repo = "small-dream/AIProxy";
+          const repo = process.env.GITHUB_REPOSITORY;
           const tag = process.env.GITHUB_REF_NAME;
           const version = tag.startsWith("v") ? tag.slice(1) : tag;
           const root = path.resolve("release-artifacts");

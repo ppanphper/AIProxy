@@ -81,7 +81,7 @@ pnpm --filter @aiproxy/desktop typecheck
 - 必须在对应原生宿主机上执行发布构建
 - updater artifacts 需要配置 `TAURI_SIGNING_PRIVATE_KEY`；未配置时 Release 仅产出普通安装包（无 `.sig` / `latest.json`，自动更新不可用，发布流程不受阻塞）
 - 配置私钥后，Release workflow 自动设置 `AIPROXY_UPDATER_ARTIFACTS=true`，构建产出 updater artifacts 并生成 `latest.json`，无需再改代码
-- updater endpoint 固定为 `https://github.com/small-dream/AIProxy/releases/latest/download/latest.json`
+- updater endpoint 固定为 `https://github.com/ppanphper/AIProxy/releases/latest/download/latest.json`（fork 分支 `master-ext`；上游为 `small-dream/AIProxy`），该仓库发布的 `latest.json` 必须用与 `tauri.conf.json` 中 `pubkey` 配对的私钥签名
 
 统一打包命令：
 
@@ -298,9 +298,7 @@ Release workflow 会基于实际构建结果自动追加“安装与更新 / Ins
 - `.github/workflows/ci.yml`：PR 与 `master` push 的质量门禁
 - `.github/workflows/release.yml`：`v*` tag 触发的三端打包发布
 
-Release workflow 的默认发布仓库为：
-
-- `small-dream/AIProxy`
+Release workflow 发布到触发它的仓库（`GITHUB_REPOSITORY`），`latest.json` 中的下载地址也指向该仓库。
 
 updater artifacts 为**条件性开启**：`release.yml` 检测到 `TAURI_SIGNING_PRIVATE_KEY` 已配置时，自动设置 `AIPROXY_UPDATER_ARTIFACTS=true`，`scripts/desktop.mjs` 据此在 `tauri build` 时注入 `--config {"bundle":{"createUpdaterArtifacts":true}}`；未配置时照常发布普通安装包，不会阻塞发版。
 
