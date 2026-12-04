@@ -8,9 +8,11 @@ export type AgentAccessPermissions = {
   exportSnapshots: boolean;
   controlCapture: boolean;
   controlSystemProxy: boolean;
+  manageThrottling: boolean;
   manageCertificates: boolean;
   deleteSessions: boolean;
   sendRequests: boolean;
+  composeRequests: boolean;
   manageRules: boolean;
   manageAutomation: boolean;
   manageUserAutomation: boolean;
@@ -119,6 +121,7 @@ export type AgentAccessResidualEffects = {
   workspaceId?: string | null;
   certificateTrusted: boolean;
   agentRuleCount: number;
+  agentThrottleRuleCount: number;
   agentAutomationResourceCount: number;
 };
 

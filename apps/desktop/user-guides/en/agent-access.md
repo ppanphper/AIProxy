@@ -1,6 +1,6 @@
 # Agent Access (MCP) Guide
 
-Agent Access lets Codex, Claude Code, and Cursor query captured traffic from AIProxy through a local MCP service. With explicit permission, the Agent can also complete first-time setup, manage certificates and SSL, start or stop capture, control the system proxy, clean sessions, replay requests, create short-lived temporary rules, and run Rewrite / Map Local automation experiments with recorded evidence. It is useful when a coding agent should reason from real requests, responses, and timing data without exporting HAR files or copying requests one by one.
+Agent Access lets Codex, Claude Code, and Cursor query captured traffic from AIProxy through a local MCP service. With explicit permission, the Agent can also complete first-time setup, manage certificates and SSL, start or stop capture, control the system proxy, clean sessions, replay requests or send composed requests through the proxy, create short-lived temporary rules, and run Rewrite / Map Local automation experiments with recorded evidence. It is useful when a coding agent should reason from real requests, responses, and timing data without exporting HAR files or copying requests one by one.
 
 When AIProxy itself has a setup, certificate, capture, system-proxy, or Agent Access failure, the Agent can call `diagnose_ai_proxy_issue` for bounded status and log evidence, likely causes, and concrete fixes. This diagnoses AIProxy, not application traffic; use the session tools for request and response analysis.
 
@@ -128,7 +128,8 @@ Base control permissions:
 | Control the system proxy | Enable or release the system proxy; the proxy must already be running before it is enabled |
 | Manage the root certificate | Generate or rotate the certificate, open the platform installer, revoke trust, and delete the certificate |
 | Delete sessions | Clear every session and body, or delete up to 200 sessions by ID in one call |
-| Replay captured requests | Resend one captured HTTP request directly to its original host and save the result as a new session |
+| Replay captured requests | Resend one captured HTTP request directly to its original host and save the result as a new session; replays bypass all rules |
+| Send composed requests through AIProxy | Compose a new request and send it through the local AIProxy listener so Rewrite, Map, DNS, throttling, and breakpoints apply; this can target arbitrary hosts |
 | Create temporary rules | Create, list, and remove whitelisted temporary Agent rules; user-defined rules remain read-only; this still uses only the legacy `manageRules` grant |
 
 Automation permissions:
@@ -161,7 +162,7 @@ If an action may have run but the response was lost, the audit write failed, or 
 
 The **Pending approvals and temporary grants** list shows pending, approved, and executing grants. You can refresh it or revoke an individual grant. Revoking a grant stops only future calls. It does not undo a request already sent, capture already started, a system proxy already enabled, a certificate already trusted, or Agent resources already created.
 
-To stop further Agent control immediately, use **Revoke control now**. It closes every control and automation permission, changes every control policy to **Blocked**, clears all temporary grants, and keeps read access. The UI then lists capture, system proxy, certificate, temporary Agent rule, and automation resources that may still be active, with entry points to stop capture, restore the system proxy, manage certificates, and inspect Agent resources. Revoking authority does not clean up side effects; handle each item explicitly.
+To stop further Agent control immediately, use **Revoke control now**. It closes all control and automation permissions, sets their policies to **Blocked**, clears temporary grants, and keeps read access. The result lists active capture, system proxy, certificate, and Agent resources. It counts active Agent endpoint throttle rules across all workspaces and offers **Stop all Agent endpoint throttle rules** as a separate action. Active endpoint rules remain in effect until you stop them, they expire, or AIProxy exits.
 
 ### Request replay
 
@@ -175,6 +176,19 @@ Two limits matter:
 - Only query parameters may change the URL; the target host must exactly match the original session. The Agent cannot use replay to send traffic to a different host.
 
 Only one replay may run at a time, with at most 10 per minute; exceeding the budget returns `RATE_LIMITED`. A successful replay is saved as a new session with `timingSource=agentReplay`. If sending fails before a response session exists, it returns `REPLAY_FAILED` and does not fabricate a session. If the captured request body was truncated, the Agent must provide a complete `body` override rather than silently sending incomplete content.
+
+### Send a request through the proxy
+
+`send_request` lets the Agent compose `method`, `url`, `headers`, and `body`; the desktop app sends the request to the local AIProxy listener instead of dialing upstream directly. The request traverses Rewrite, Map, DNS, throttling, and breakpoints, and is persisted as a normal session. The tool returns `newSessionId`; call `get_session` for headers, body, timing, and `ruleTraces`. **A successful response does not prove a rule matched** — inspect the new session's rule traces.
+
+Prerequisites:
+
+- `composeRequests` is enabled and AIProxy is capturing; a stopped proxy returns `PROXY_NOT_RUNNING`. This permission is independent of `sendRequests` and is not enabled by replay access.
+- HTTPS also requires SSL interception and a root certificate; otherwise the tool returns `SSL_INTERCEPTION_DISABLED` or `CERTIFICATE_UNAVAILABLE`.
+- The body is limited to 1 MiB and binary file uploads are not supported. The Agent cannot set `Host`, `Content-Length`, `Transfer-Encoding`, `Proxy-*`, HTTP/2 pseudo-headers, or internal `x-aiproxy-*` headers.
+- Link-local and cloud-metadata addresses (`169.254.0.0/16`, `fe80::/10`) are rejected. The target is also resolved before sending; aliases of AIProxy's own listener port are rejected to prevent recursion. Redirects are not followed; 3xx responses are returned as-is.
+
+Only one `send_request` may run at a time, with at most 20 per minute; exceeding the budget returns `RATE_LIMITED`. It creates a real outbound request, so non-idempotent methods must be explicitly requested by you. A breakpoint can pause the request until it times out. `captured=false` means no finalized captured session was correlated within the wait window; the reason is listed in `limitations`. The client waits up to 45 seconds. If it returns `SEND_REQUEST_OUTCOME_UNKNOWN`, the proxy may still be processing the request: do not retry a non-idempotent request; inspect the latest sessions first.
 
 ### Temporary Agent rules
 
@@ -190,6 +204,34 @@ The lifecycle is deliberately short:
 
 Creating a rule beyond the limit returns `RULE_LIMIT_EXCEEDED`; editing one from the Rules page returns `RULE_READ_ONLY`. Call `remove_agent_rules` when the experiment ends rather than relying on expiry.
 
+### Control throttling through MCP
+
+Enable `manageThrottling` under **Settings → Agent Access → Control permissions → Control throttling**. The permission defaults to **Blocked**. If you choose **Ask**, approve each action separately.
+
+- `get_throttle_status` defaults to the active workspace and returns `workspaceId`, `activeProfileId`, available `profiles`, and active `agentEndpoints`.
+- `set_throttle_profile` accepts `workspaceId`, `enabled: true`, and `profileId` to enable or switch a workspace-wide preset. To turn it off, use `enabled: false` and omit `profileId`. The selection is saved. Agent endpoint rules keep their own deadlines.
+- `set_throttle_endpoint` accepts the workspace, an absolute endpoint URL, an optional `method`, `enabled: true`, and `settings`. It matches the original request's scheme, host, port, and path across all query variants. A method-specific rule takes priority over an all-methods rule for the same endpoint. To disable the rule, use the same workspace, URL, and method with `enabled: false` and omit `settings`.
+
+For example, limit bandwidth and add delay for `GET /v1/items` with the following settings.
+
+```json
+{
+  "workspaceId": "default",
+  "url": "https://api.example.com/v1/items",
+  "method": "GET",
+  "enabled": true,
+  "settings": {
+    "latencyMs": 300,
+    "uploadKbps": 320,
+    "downloadKbps": 768,
+    "packetLossPercent": 1.2,
+    "ttlSeconds": 900
+  }
+}
+```
+
+Latency is in milliseconds and bandwidth is in kbps, with `0` for unlimited bandwidth. `packetLossPercent` is a percentage. Endpoint rules last 900 seconds by default, accept a lifetime of 1–3600 seconds, and clear when AIProxy exits. For verification, send a real client request through the proxy and inspect `timing` and `ruleTraces` with `get_session`. HTTPS requires interception.
+
 ### Agent automation experiments
 
 Automation experiments are separate from legacy `create_agent_rule`. Every automation tool requires the new `manageAutomation` permission, and this release writes only Rewrite and Map Local. Legacy temporary rules continue to use `manageRules`; that grant never adds persistence, scripts, or cross-host capability.
@@ -203,7 +245,7 @@ This release supports:
 - A persistent plan cannot update a resource that still belongs to an ephemeral experiment. Wait for expiry, clear Agent resources first, or create a new persistent resource; in-place lifecycle conversion is not supported.
 - Map Local files must be inside an approved root under **Settings → Agent Access → Approved Map Local roots**, or reference an asset managed by the same plan. Up to 10 roots are allowed; add them only through the native folder picker, and missing paths stay listed with a warning. Escape, a missing file, a non-regular file, or a symlink escape returns `PATH_NOT_APPROVED`.
 - Rewrite Redirect targets must be HTTP/S URLs on the host matched by the rule. A cross-host Redirect returns `FEATURE_NOT_AVAILABLE`; enabling **Map to other hosts** does not bypass it.
-- In this release, Map Remote, DNS, Script, Throttle Profile / Rule, Breakpoint, Throttle activation, global scope, cross-host Redirects, and cross-host mapping writes all return `FEATURE_NOT_AVAILABLE`.
+- Automation plans accept Rewrite and Map Local. They return `FEATURE_NOT_AVAILABLE` for Map Remote, DNS, Script, Throttle, Breakpoint, global scope, cross-host Redirects, and cross-host mappings. Throttling uses dedicated tools and a separate permission.
 
 #### Create a temporary JSON response patch from a capture
 
@@ -316,7 +358,7 @@ If the Agent says it cannot see response bodies, confirm that you connected with
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | The user denied the action, the 30-second approval window expired, or the grant was revoked. Do not retry in a loop; let the user decide again. |
 | `CONTROL_UNAVAILABLE` | When capture is running, AIProxy automatically restores a missing local control endpoint or descriptor. Check `get_app_status` again after a few seconds. If control stays unavailable, check the desktop log and that the desktop and MCP versions match. Open AIProxy if it is closed. |
 | `AUDIT_UNAVAILABLE` | The audit log is not writable, so the sensitive action was rejected. Fix data-directory permissions; do not retry in a loop. |
-| `FEATURE_NOT_AVAILABLE` | This resource or operation is not enabled in the first release, including Map Remote, DNS, Script, Throttle, Breakpoint, global scope, and activation. Enabling a reserved permission does not bypass it. |
+| `FEATURE_NOT_AVAILABLE` | Automation plans do not support Map Remote, DNS, Script, Throttle, Breakpoint, global scope, or activation. Use the dedicated tools documented here for throttling. |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | The plan or scope changed. Re-read resources and run `validate_automation_plan` again instead of reusing stale hashes. |
 | `PLAN_HANDLE_EXPIRED` | The `planId` expired, was evicted, came from another sidecar/client, or the sidecar restarted. Re-validate with the original plan and `idempotencyKey`; an already-applied change returns `alreadyApplied=true`. |
 | `IDEMPOTENCY_CONFLICT` | The same `idempotencyKey` was used for a different plan. Inspect the returned `changeId`, then use a new key or the original plan. |

@@ -16,7 +16,7 @@ mod proxy;
 mod rules;
 mod script_decode;
 mod sessions;
-mod throttling;
+pub(crate) mod throttling;
 mod workspaces;
 mod ws;
 
