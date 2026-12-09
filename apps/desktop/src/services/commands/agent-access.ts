@@ -34,9 +34,11 @@ const defaultPermissions = {
   exportSnapshots: false,
   controlCapture: false,
   controlSystemProxy: false,
+  manageThrottling: false,
   manageCertificates: false,
   deleteSessions: false,
   sendRequests: false,
+  composeRequests: false,
   manageRules: false,
   manageAutomation: false,
   manageUserAutomation: false,
@@ -51,6 +53,7 @@ const defaultGrantRequestPolicy = Object.fromEntries(
     capability,
     [
       "controlSystemProxy",
+      "manageThrottling",
       "manageCertificates",
       "deleteSessions",
       "manageScripts",
@@ -79,7 +82,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "3.6",
+    bundledSkillVersion: "4.2",
     configFormat: "toml",
     configSnippet:
       '[mcp_servers.aiproxy]\ncommand = "<path-to-aiproxy-mcp>"\nargs = ["--data-dir", "<path-to-aiproxy-data>"]\n',
@@ -93,7 +96,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "3.6",
+    bundledSkillVersion: "4.2",
     configFormat: "json",
     configSnippet: JSON.stringify(
       {
@@ -118,7 +121,7 @@ const fallbackClients: AgentAccessSettings["clients"] = [
     skillInstalled: false,
     skillManaged: false,
     skillVersion: null,
-    bundledSkillVersion: "3.6",
+    bundledSkillVersion: "4.2",
     configFormat: "json",
     configSnippet: JSON.stringify(
       {
@@ -267,6 +270,7 @@ export async function revokeAgentControlPermissions(): Promise<RevokeAgentContro
         workspaceId: null,
         certificateTrusted: false,
         agentRuleCount: 0,
+        agentThrottleRuleCount: 0,
         agentAutomationResourceCount: 0,
       },
       grantsCleared: true,

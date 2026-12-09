@@ -59,12 +59,19 @@ pub struct AgentAccessPermissions {
     #[serde(default)]
     pub control_system_proxy: bool,
     #[serde(default)]
+    pub manage_throttling: bool,
+    #[serde(default)]
     pub manage_certificates: bool,
     #[serde(default)]
     pub delete_sessions: bool,
     /// Allow replaying captured requests against their original upstream host.
     #[serde(default)]
     pub send_requests: bool,
+    /// Allow composing and sending new requests through the local AIProxy
+    /// listener. Separate from replay so a host-locked replay grant never
+    /// authorizes arbitrary composed targets.
+    #[serde(default)]
+    pub compose_requests: bool,
     /// Allow creating and removing temporary in-memory Agent rules.
     #[serde(default)]
     pub manage_rules: bool,
@@ -100,9 +107,11 @@ impl Default for AgentAccessPermissions {
             export_snapshots: false,
             control_capture: false,
             control_system_proxy: false,
+            manage_throttling: false,
             manage_certificates: false,
             delete_sessions: false,
             send_requests: false,
+            compose_requests: false,
             manage_rules: false,
             manage_automation: false,
             manage_user_automation: false,
@@ -124,9 +133,11 @@ impl AgentAccessPermissions {
             AgentCapability::ExportSnapshots => self.export_snapshots,
             AgentCapability::ControlCapture => self.control_capture,
             AgentCapability::ControlSystemProxy => self.control_system_proxy,
+            AgentCapability::ManageThrottling => self.manage_throttling,
             AgentCapability::ManageCertificates => self.manage_certificates,
             AgentCapability::DeleteSessions => self.delete_sessions,
             AgentCapability::SendRequests => self.send_requests,
+            AgentCapability::ComposeRequests => self.compose_requests,
             AgentCapability::ManageRules => self.manage_rules,
             AgentCapability::ManageAutomation => self.manage_automation,
             AgentCapability::ManageUserAutomation => self.manage_user_automation,
@@ -237,7 +248,7 @@ impl Default for AgentAccessConfig {
 
 fn default_grant_request_policy(
 ) -> std::collections::BTreeMap<AgentCapability, AgentGrantRequestPolicy> {
-    const CAPABILITIES: [AgentCapability; 17] = [
+    const CAPABILITIES: [AgentCapability; 19] = [
         AgentCapability::ReadSessions,
         AgentCapability::ReadBodies,
         AgentCapability::ReadRawBodies,
@@ -245,9 +256,11 @@ fn default_grant_request_policy(
         AgentCapability::ExportSnapshots,
         AgentCapability::ControlCapture,
         AgentCapability::ControlSystemProxy,
+        AgentCapability::ManageThrottling,
         AgentCapability::ManageCertificates,
         AgentCapability::DeleteSessions,
         AgentCapability::SendRequests,
+        AgentCapability::ComposeRequests,
         AgentCapability::ManageRules,
         AgentCapability::ManageAutomation,
         AgentCapability::ManageUserAutomation,
@@ -262,6 +275,7 @@ fn default_grant_request_policy(
             let policy = match capability {
                 AgentCapability::ReadSessions
                 | AgentCapability::ControlSystemProxy
+                | AgentCapability::ManageThrottling
                 | AgentCapability::ManageCertificates
                 | AgentCapability::DeleteSessions
                 | AgentCapability::ManageScripts
@@ -683,6 +697,8 @@ mod tests {
         assert!(!loaded.permissions.manage_cross_host_mappings);
         assert!(!loaded.permissions.manage_proxied_verification);
         assert!(!loaded.permissions.manage_global_automation);
+        assert!(!loaded.permissions.compose_requests);
+        assert!(!loaded.permissions.manage_throttling);
     }
 
     #[test]
@@ -691,6 +707,7 @@ mod tests {
         for capability in [
             AgentCapability::ReadSessions,
             AgentCapability::ControlSystemProxy,
+            AgentCapability::ManageThrottling,
             AgentCapability::ManageCertificates,
             AgentCapability::DeleteSessions,
             AgentCapability::ManageScripts,

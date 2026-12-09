@@ -7,9 +7,13 @@ use serde_json::Value;
 
 mod automation;
 mod grant;
+mod test_timelines;
+mod throttling;
 
 pub use automation::*;
 pub use grant::*;
+pub use test_timelines::*;
+pub use throttling::*;
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 4;
 pub const CONTROL_DESCRIPTOR_FILE: &str = "agent-control.json";
@@ -64,15 +68,22 @@ pub enum ControlOperation {
     GetStatus,
     ReadDiagnosticLogs(ReadDiagnosticLogsParams),
     ConfigureWorkspace(ConfigureWorkspaceParams),
+    CreateTestTimeline(CreateTestTimelineParams),
+    MarkTestCase(MarkTestCaseParams),
+    FinishTestTimeline(FinishTestTimelineParams),
     StartCapture(WorkspaceParams),
     StopCapture(WorkspaceParams),
     SetSystemProxy(SetSystemProxyParams),
+    GetThrottleStatus(ThrottleStatusParams),
+    SetThrottleProfile(SetThrottleProfileParams),
+    SetThrottleEndpoint(SetThrottleEndpointParams),
     GenerateCertificate(GenerateCertificateParams),
     OpenCertificateInstaller,
     RemoveCertificateTrust,
     ClearSessions,
     DeleteSessions(DeleteSessionsParams),
     ReplaySession(ReplaySessionParams),
+    SendRequest(SendRequestParams),
     CreateAgentRule(CreateAgentRuleParams),
     ListAgentRules,
     RemoveAgentRules(RemoveAgentRulesParams),
@@ -105,10 +116,20 @@ impl ControlOperation {
             | Self::ReadDiagnosticLogs(_)
             | Self::RequestAgentGrant(_)
             | Self::ConsumeAgentGrant(_) => Vec::new(),
-            Self::ConfigureWorkspace(_) | Self::StartCapture(_) | Self::StopCapture(_) => {
+            Self::CreateTestTimeline(_)
+            | Self::MarkTestCase(_)
+            | Self::FinishTestTimeline(_)
+            | Self::ConfigureWorkspace(_)
+            | Self::StartCapture(_)
+            | Self::StopCapture(_) => {
                 vec![ControlPermission::ControlCapture]
             }
             Self::SetSystemProxy(_) => vec![ControlPermission::ControlSystemProxy],
+            Self::GetThrottleStatus(_)
+            | Self::SetThrottleProfile(_)
+            | Self::SetThrottleEndpoint(_) => {
+                vec![ControlPermission::ManageThrottling]
+            }
             Self::GenerateCertificate(_)
             | Self::OpenCertificateInstaller
             | Self::RemoveCertificateTrust => vec![ControlPermission::ManageCertificates],
@@ -116,6 +137,7 @@ impl ControlOperation {
                 vec![ControlPermission::DeleteSessions]
             }
             Self::ReplaySession(_) => vec![ControlPermission::SendRequests],
+            Self::SendRequest(_) => vec![ControlPermission::ComposeRequests],
             Self::CreateAgentRule(_) | Self::ListAgentRules | Self::RemoveAgentRules(_) => {
                 vec![ControlPermission::ManageRules]
             }
@@ -153,6 +175,7 @@ impl ControlOperation {
         !matches!(
             self,
             Self::GetStatus
+                | Self::GetThrottleStatus(_)
                 | Self::ReadDiagnosticLogs(_)
                 | Self::ListAgentRules
                 | Self::ListAutomationResources(_)
@@ -177,15 +200,22 @@ impl ControlOperation {
             Self::GetStatus => "getStatus",
             Self::ReadDiagnosticLogs(_) => "readDiagnosticLogs",
             Self::ConfigureWorkspace(_) => "configureWorkspace",
+            Self::CreateTestTimeline(_) => "createTestTimeline",
+            Self::MarkTestCase(_) => "markTestCase",
+            Self::FinishTestTimeline(_) => "finishTestTimeline",
             Self::StartCapture(_) => "startCapture",
             Self::StopCapture(_) => "stopCapture",
             Self::SetSystemProxy(_) => "setSystemProxy",
+            Self::GetThrottleStatus(_) => "getThrottleStatus",
+            Self::SetThrottleProfile(_) => "setThrottleProfile",
+            Self::SetThrottleEndpoint(_) => "setThrottleEndpoint",
             Self::GenerateCertificate(_) => "generateCertificate",
             Self::OpenCertificateInstaller => "openCertificateInstaller",
             Self::RemoveCertificateTrust => "removeCertificateTrust",
             Self::ClearSessions => "clearSessions",
             Self::DeleteSessions(_) => "deleteSessions",
             Self::ReplaySession(_) => "replaySession",
+            Self::SendRequest(_) => "sendRequest",
             Self::CreateAgentRule(_) => "createAgentRule",
             Self::ListAgentRules => "listAgentRules",
             Self::RemoveAgentRules(_) => "removeAgentRules",
@@ -214,15 +244,22 @@ impl ControlOperation {
             Self::GetStatus => "get_app_status",
             Self::ReadDiagnosticLogs(_) => "diagnose_ai_proxy_issue",
             Self::ConfigureWorkspace(_) => "configure_workspace",
+            Self::CreateTestTimeline(_) => "create_test_timeline",
+            Self::MarkTestCase(_) => "mark_test_case",
+            Self::FinishTestTimeline(_) => "finish_test_timeline",
             Self::StartCapture(_) => "start_capture",
             Self::StopCapture(_) => "stop_capture",
             Self::SetSystemProxy(_) => "set_system_proxy",
+            Self::GetThrottleStatus(_) => "get_throttle_status",
+            Self::SetThrottleProfile(_) => "set_throttle_profile",
+            Self::SetThrottleEndpoint(_) => "set_throttle_endpoint",
             Self::GenerateCertificate(_) => "generate_certificate",
             Self::OpenCertificateInstaller => "open_certificate_installer",
             Self::RemoveCertificateTrust => "remove_certificate_trust",
             Self::ClearSessions => "clear_sessions",
             Self::DeleteSessions(_) => "delete_sessions",
             Self::ReplaySession(_) => "replay_session",
+            Self::SendRequest(_) => "send_request",
             Self::CreateAgentRule(_) => "create_agent_rule",
             Self::ListAgentRules => "list_agent_rules",
             Self::RemoveAgentRules(_) => "remove_agent_rules",
@@ -256,6 +293,9 @@ impl ControlOperation {
                 "Configure workspace {} (port/SSL/HTTP2 policy)",
                 params.workspace_id.as_deref().unwrap_or("active")
             ),
+            Self::CreateTestTimeline(_) => "Create a named test timeline".to_string(),
+            Self::MarkTestCase(_) => "Add a test case marker".to_string(),
+            Self::FinishTestTimeline(_) => "Finish a test timeline".to_string(),
             Self::StartCapture(params) => format!(
                 "Start capture for workspace {}",
                 params.workspace_id.as_deref().unwrap_or("active")
@@ -267,6 +307,21 @@ impl ControlOperation {
             Self::SetSystemProxy(params) => {
                 format!("Set system proxy enabled={}", params.enabled)
             }
+            Self::GetThrottleStatus(_) => "Read workspace throttling status".into(),
+            Self::SetThrottleProfile(params) => {
+                format!("Set workspace-wide throttling enabled={}", params.enabled)
+            }
+            Self::SetThrottleEndpoint(params) => match &params.settings {
+                Some(settings) => format!(
+                    "Set endpoint throttling (delay={} ms, upload={} kbps, download={} kbps, loss={}%, duration={} s)",
+                    settings.latency_ms,
+                    settings.upload_kbps,
+                    settings.download_kbps,
+                    settings.packet_loss_percent,
+                    settings.ttl_seconds,
+                ),
+                None => "Disable an Agent endpoint throttle rule".into(),
+            },
             Self::GenerateCertificate(params) => format!(
                 "Generate root certificate (forceRegenerate={})",
                 params.force_regenerate
@@ -289,6 +344,27 @@ impl ControlOperation {
                 format!(
                     "Replay session {} directly to its original upstream (overrides={field_summary})",
                     params.session_id
+                )
+            }
+            Self::SendRequest(params) => {
+                // Drop the query string so credentials or one-time tokens in
+                // URLs never reach the audit log or approval dialog.
+                let target = params.url.split('?').next().unwrap_or(&params.url);
+                let mut target = target.chars().take(240).collect::<String>();
+                if params.url.split('?').next().unwrap_or("").chars().count() > 240 {
+                    target.push('…');
+                }
+                let body = params
+                    .body
+                    .as_ref()
+                    .map(|body| format!(", body={} bytes", body.len()))
+                    .unwrap_or_default();
+                format!(
+                    "Send {} {} through the AIProxy proxy (headers={}{})",
+                    params.method.to_ascii_uppercase(),
+                    target,
+                    params.headers.len(),
+                    body
                 )
             }
             Self::CreateAgentRule(params) => format!(
@@ -369,9 +445,11 @@ pub enum ControlPermission {
     ReadBodies,
     ControlCapture,
     ControlSystemProxy,
+    ManageThrottling,
     ManageCertificates,
     DeleteSessions,
     SendRequests,
+    ComposeRequests,
     ManageRules,
     ManageAutomation,
     ManageUserAutomation,
@@ -495,6 +573,20 @@ pub struct ReplaySessionParams {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub json_set: BTreeMap<String, Value>,
+}
+
+/// One request composed by an Agent and sent through the local AIProxy
+/// listener, so the live rule pipeline (Rewrite, Map, DNS, Throttle,
+/// Breakpoints) applies and the request is captured as a normal session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SendRequestParams {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<HeaderOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 fn replay_override_fields(params: &ReplaySessionParams) -> Vec<&'static str> {
@@ -1025,6 +1117,25 @@ mod tests {
             Some(ControlPermission::SendRequests)
         );
         assert_eq!(
+            ControlOperation::SendRequest(SendRequestParams {
+                method: "POST".to_string(),
+                url: "https://api.example.com/v1/items".to_string(),
+                headers: Vec::new(),
+                body: None,
+            })
+            .required_permission(),
+            Some(ControlPermission::ComposeRequests)
+        );
+        let send = ControlOperation::SendRequest(SendRequestParams {
+            method: "POST".to_string(),
+            url: "https://api.example.com/v1/items".to_string(),
+            headers: Vec::new(),
+            body: None,
+        });
+        assert!(send.is_write());
+        assert_eq!(send.method_name(), "sendRequest");
+        assert_eq!(send.audit_tool_name(), "send_request");
+        assert_eq!(
             ControlOperation::CreateAgentRule(CreateAgentRuleParams {
                 url_pattern: "https://api.example.com/*".to_string(),
                 methods: Vec::new(),
@@ -1087,6 +1198,12 @@ mod tests {
                 body: None,
                 json_set: BTreeMap::new(),
             }),
+            ControlOperation::SendRequest(SendRequestParams {
+                method: "POST".to_string(),
+                url: "https://api.example.com/v1/items".to_string(),
+                headers: Vec::new(),
+                body: None,
+            }),
             ControlOperation::CreateAgentRule(CreateAgentRuleParams {
                 url_pattern: "https://api.example.com/*".to_string(),
                 methods: Vec::new(),
@@ -1120,6 +1237,7 @@ mod tests {
                 "clear_sessions",
                 "delete_sessions",
                 "replay_session",
+                "send_request",
                 "create_agent_rule",
                 "list_agent_rules",
                 "remove_agent_rules",
@@ -1168,6 +1286,22 @@ mod tests {
         .action_summary();
         assert!(rule.contains("setRequestHeader"));
         assert!(!rule.contains("RULE_SECRET"));
+
+        let send = ControlOperation::SendRequest(SendRequestParams {
+            method: "post".to_string(),
+            url: "https://api.example.com/v1/items?token=QUERY_SECRET".to_string(),
+            headers: vec![HeaderOverride {
+                name: "Authorization".to_string(),
+                value: "Bearer HEADER_SECRET".to_string(),
+            }],
+            body: Some("BODY_SECRET".to_string()),
+        })
+        .action_summary();
+        assert!(send.contains("POST"));
+        assert!(send.contains("https://api.example.com/v1/items"));
+        assert!(!send.contains("QUERY_SECRET"));
+        assert!(!send.contains("HEADER_SECRET"));
+        assert!(!send.contains("BODY_SECRET"));
     }
 
     #[test]

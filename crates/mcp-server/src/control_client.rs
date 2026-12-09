@@ -15,6 +15,7 @@ use aiproxy_agent_control::{
 };
 use interprocess::local_socket::{prelude::*, Stream};
 use serde_json::Value;
+use url::Url;
 
 use crate::config::{AgentAccessConfig, AppPaths};
 use crate::context::TOOL_TIMEOUT;
@@ -64,9 +65,11 @@ pub fn operation_has_permission(config: &AgentAccessConfig, permission: ControlP
         ControlPermission::ReadBodies => config.permissions.read_bodies,
         ControlPermission::ControlCapture => config.permissions.control_capture,
         ControlPermission::ControlSystemProxy => config.permissions.control_system_proxy,
+        ControlPermission::ManageThrottling => config.permissions.manage_throttling,
         ControlPermission::ManageCertificates => config.permissions.manage_certificates,
         ControlPermission::DeleteSessions => config.permissions.delete_sessions,
         ControlPermission::SendRequests => config.permissions.send_requests,
+        ControlPermission::ComposeRequests => config.permissions.compose_requests,
         ControlPermission::ManageRules => config.permissions.manage_rules,
         ControlPermission::ManageAutomation => config.permissions.manage_automation,
         ControlPermission::ManageUserAutomation => config.permissions.manage_user_automation,
@@ -84,9 +87,11 @@ pub fn permission_label(permission: ControlPermission) -> &'static str {
         ControlPermission::ReadBodies => "readBodies",
         ControlPermission::ControlCapture => "controlCapture",
         ControlPermission::ControlSystemProxy => "controlSystemProxy",
+        ControlPermission::ManageThrottling => "manageThrottling",
         ControlPermission::ManageCertificates => "manageCertificates",
         ControlPermission::DeleteSessions => "deleteSessions",
         ControlPermission::SendRequests => "sendRequests",
+        ControlPermission::ComposeRequests => "composeRequests",
         ControlPermission::ManageRules => "manageRules",
         ControlPermission::ManageAutomation => "manageAutomation",
         ControlPermission::ManageUserAutomation => "manageUserAutomation",
@@ -351,9 +356,11 @@ pub fn capability_for_permission(permission: ControlPermission) -> AgentCapabili
         ControlPermission::ReadBodies => AgentCapability::ReadBodies,
         ControlPermission::ControlCapture => AgentCapability::ControlCapture,
         ControlPermission::ControlSystemProxy => AgentCapability::ControlSystemProxy,
+        ControlPermission::ManageThrottling => AgentCapability::ManageThrottling,
         ControlPermission::ManageCertificates => AgentCapability::ManageCertificates,
         ControlPermission::DeleteSessions => AgentCapability::DeleteSessions,
         ControlPermission::SendRequests => AgentCapability::SendRequests,
+        ControlPermission::ComposeRequests => AgentCapability::ComposeRequests,
         ControlPermission::ManageRules => AgentCapability::ManageRules,
         ControlPermission::ManageAutomation => AgentCapability::ManageAutomation,
         ControlPermission::ManageUserAutomation => AgentCapability::ManageUserAutomation,
@@ -403,6 +410,8 @@ fn capability_allows_repeat(capability: AgentCapability) -> bool {
 
 fn operation_non_idempotent(operation: &ControlOperation) -> bool {
     match operation {
+        ControlOperation::CreateTestTimeline(params) => params.timeline_id.is_none(),
+        ControlOperation::MarkTestCase(params) => params.marker_id.is_none(),
         ControlOperation::ReplaySession(params) => params
             .method
             .as_deref()
@@ -413,6 +422,10 @@ fn operation_non_idempotent(operation: &ControlOperation) -> bool {
                 )
             })
             .unwrap_or(true),
+        ControlOperation::SendRequest(params) => !matches!(
+            params.method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "OPTIONS"
+        ),
         ControlOperation::DeleteSessions(_)
         | ControlOperation::ClearSessions
         | ControlOperation::RemoveCertificateTrust
@@ -431,8 +444,37 @@ fn operation_scope(operation: &ControlOperation) -> AgentGrantScope {
             session_ids: params.session_ids.clone(),
             ..AgentGrantScope::default()
         },
+        ControlOperation::SendRequest(params) => {
+            let parsed = Url::parse(params.url.trim()).ok();
+            AgentGrantScope {
+                host: parsed
+                    .as_ref()
+                    .and_then(|url| url.host_str())
+                    .map(str::to_string),
+                path_prefix: parsed
+                    .as_ref()
+                    .map(|url| url.path().to_string())
+                    .filter(|path| !path.is_empty()),
+                methods: vec![params.method.trim().to_ascii_uppercase()],
+                ..AgentGrantScope::default()
+            }
+        }
         ControlOperation::ConfigureWorkspace(params) => AgentGrantScope {
             workspace_id: params.workspace_id.clone(),
+            ..AgentGrantScope::default()
+        },
+        ControlOperation::GetThrottleStatus(params) => AgentGrantScope {
+            workspace_id: params.workspace_id.clone(),
+            ..AgentGrantScope::default()
+        },
+        ControlOperation::SetThrottleProfile(params) => AgentGrantScope {
+            workspace_id: Some(params.workspace_id.clone()),
+            ..AgentGrantScope::default()
+        },
+        ControlOperation::SetThrottleEndpoint(params) => AgentGrantScope {
+            workspace_id: Some(params.workspace_id.clone()),
+            match_url: Some(params.url.clone()),
+            methods: params.method.iter().cloned().collect(),
             ..AgentGrantScope::default()
         },
         ControlOperation::StartCapture(params) | ControlOperation::StopCapture(params) => {
@@ -1380,6 +1422,26 @@ mod tests {
         assert_eq!(scope.methods, vec!["POST".to_string()]);
         assert_eq!(scope.host.as_deref(), Some("api.example.com"));
         assert_eq!(scope.path_prefix.as_deref(), Some("/v1/orders"));
+    }
+
+    #[test]
+    fn repeatable_marker_approval_requires_a_stable_id() {
+        let mut params = aiproxy_agent_control::MarkTestCaseParams {
+            timeline_id: "run".into(),
+            case_name: "TMT".into(),
+            marker_id: None,
+            case_id: None,
+            launch: None,
+            app: None,
+            note: None,
+        };
+        assert!(operation_non_idempotent(&ControlOperation::MarkTestCase(
+            params.clone()
+        )));
+        params.marker_id = Some("case-1".into());
+        assert!(!operation_non_idempotent(&ControlOperation::MarkTestCase(
+            params
+        )));
     }
 
     #[test]
