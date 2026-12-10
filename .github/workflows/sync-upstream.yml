@@ -1,7 +1,8 @@
 # Fork-only: master-ext follows upstream releases. Once a day, merge the latest
 # upstream release into master-ext on a sync/upstream-<tag> branch and open a
-# PR; CI runs on that PR. When the merge conflicts, the PR points at the
-# release commit and lists the conflicting files.
+# PR; CI runs on that PR and merge-upstream-sync.yml merges it once CI passes.
+# When the merge conflicts, the PR points at the release commit and lists the
+# conflicting files.
 #
 # Requirements:
 # - This file must be on the repository's default branch; scheduled workflows

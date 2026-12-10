@@ -1,0 +1,38 @@
+# Fork-only: when CI passes on a sync/upstream-<tag> PR opened by
+# sync-upstream.yml, merge it into master-ext with a merge commit so upstream
+# history stays an ancestor. A conflict PR merges the same way once its
+# conflicts are resolved and CI passes.
+#
+# Requirements:
+# - This file must be on the repository's default branch; workflow_run
+#   triggers only run there.
+# - SYNC_UPSTREAM_TOKEN (see sync-upstream.yml) merges the PR; GITHUB_TOKEN
+#   cannot merge upstream changes to workflow files.
+name: Merge upstream sync
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  merge:
+    name: Merge
+    # Same-repo branches only: a fork PR can reuse the branch name.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'sync/upstream-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge the sync PR
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        # --match-head-commit skips the merge if the branch moved after CI ran.
+        run: gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$SHA"
