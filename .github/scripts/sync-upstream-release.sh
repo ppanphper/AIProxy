@@ -57,12 +57,12 @@ fi
 release_url="https://github.com/${upstream_repo}/releases/tag/${tag}"
 if [[ -z "$conflicts" ]]; then
   title="Merge upstream ${tag} into ${target}"
-  body="Merges upstream [${tag}](${release_url}) into \`${target}\`. CI runs on this PR.
+  body="Merges upstream [${tag}](${release_url}) into \`${target}\`. It merges itself with a merge commit once CI passes (\`.github/workflows/merge-upstream-sync.yml\`).
 
-Merge with **Create a merge commit** (not squash or rebase) so upstream history stays an ancestor of \`${target}\`."
+To merge by hand, use **Create a merge commit** (not squash or rebase) so upstream history stays an ancestor of \`${target}\`."
 else
   title="Merge upstream ${tag} into ${target} (conflicts)"
-  body="Upstream [${tag}](${release_url}) does not merge cleanly into \`${target}\`. This branch points at the release commit; resolve the conflicts, then merge with **Create a merge commit**.
+  body="Upstream [${tag}](${release_url}) does not merge cleanly into \`${target}\`. This branch points at the release commit. Resolve the conflicts and it merges itself with a merge commit once CI passes.
 
 Conflicting files:
 $(sed 's/.*/- `&`/' <<<"$conflicts")"
