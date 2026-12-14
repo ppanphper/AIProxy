@@ -5,7 +5,7 @@
 - 产品代号：`AIProxy`
 - 文档类型：接口规范文档
 - 当前阶段：`P3 / 持续改进完成后的契约同步`
-- 文档状态：`Living Spec v1.3`
+- 文档状态：`Living Spec v1.4`
 - 关联文档：
   - `docs/PRD.md`
   - `docs/ARCHITECTURE.md`
@@ -628,6 +628,47 @@ type ScriptSessionTrace = {
 };
 ```
 
+## 5.12 EncryptedTunnelSummary
+
+一条经过 AIProxy、但因未命中启用中的 Include 白名单而盲转发（未解密）的 CONNECT 隧道。统计单位是**连接**，不是请求；记录带 `workspaceId`，Sessions 只展示当前活动工作区的记录，并在同一工作区、同一会话容器内按规范化 `host + port` 聚合。
+
+```ts
+type EncryptedTunnelStatus = "active" | "completed" | "failed" | "interrupted";
+
+// 首版只上报 Include 未命中；Exclude / sslBlindHosts / 全局关闭 SSL 不进入该模型。
+type EncryptedTunnelReason = "includeMiss";
+
+type EncryptedTunnelSummary = {
+  id: string; // 每次连接尝试唯一
+  workspaceId: string;
+  host: string; // 小写、已去空白
+  port: number;
+  reason: EncryptedTunnelReason;
+  status: EncryptedTunnelStatus;
+  startedAt: string; // RFC 3339 UTC，毫秒精度
+  lastActivityAt: string; // RFC 3339 UTC，毫秒精度
+  finishedAt?: string;
+  connectMs?: number; // 仅成功拨号（含上游代理协商）的连接
+  sentBytes: number; // 客户端 → 上游，成功转发
+  receivedBytes: number; // 上游 → 客户端，成功转发
+  clientAddress?: string;
+};
+```
+
+状态语义：
+
+- `active`：拨号中或转发中，尚未结束。
+- `completed`：双向 relay 正常结束。
+- `failed`：拨号失败或转发 I/O 错误；已转发字节保留。
+- `interrupted`：空闲超时或停止代理/采集时强制结束；已转发字节保留。
+
+字段约束：
+
+- 时间统一为定宽 UTC RFC 3339（例如 `2026-12-14T05:59:38.000Z`），因此前后端可直接按字符串比较新旧。
+- `connectMs` 只对成功拨号的连接出现；拨号失败的连接缺省，Overview 的平均连接时间也只统计有测量值的连接。
+- `lastActivityAt` 是最后一次成功建立上游连接或成功转发字节的时间；空闲超时、转发结束或停止代理只更新 `finishedAt`，不得把“结束采集”当作隧道活动。
+- 新记录不进入普通请求计数、Insights、HAR 导出或 MCP 会话检索；记录仅在本应用运行期间保留，清空会话时同步清除，退出应用后丢弃。
+
 ## 6. Command Specification
 
 ## 6.1 Proxy Commands
@@ -981,6 +1022,27 @@ type ListSessionsOutput = SessionSummary[];
 - 淘汰是**真正的回收**：对应 `session_summaries` / `session_details` / `ws_messages` 行与 body 文件会一并删除，并发出 `session-remove`。因此列表、`get_insights`、`search_sessions`、body 目录与磁盘占用始终一致。
 - 会话本身不跨启动持久：桌面端启动时会清空会话存储，因此上述上限是「单次运行」的保留窗口，而不是跨启动的历史配额。
 - 淘汰会在会话写入路径上同步完成（持会话生命周期锁），属低频事件；发生时会写入 `session_summary_evicted_and_deleted` 警告日志。
+
+### `list_encrypted_tunnels`
+
+请求：
+
+```ts
+type ListEncryptedTunnelsInput = Record<string, never>;
+```
+
+响应：
+
+```ts
+type ListEncryptedTunnelsOutput = EncryptedTunnelSummary[];
+```
+
+行为约束：
+
+- 返回本次应用运行期间、当前桌面运行时内存中的 Encrypted 隧道快照，按 `startedAt` 升序排列（同时间按 `id`），保证前端首次渲染顺序稳定。
+- 内存缓存上限 `5000` 条；超出时优先回收最早结束的连接，只有全部仍处于 `active` 时才回收最早开始的连接。被回收的 ID 通过 `encrypted-tunnels-removed` 通知前端。
+- `clear_sessions` 会同步清空该缓存并记录清空 cutoff；早于 cutoff 开始的延迟事件被丢弃，避免清空前的连接在清空后重新出现。cutoff 与清空事件在同一临界区内写入，保证清空后开始的连接其更新一定排在清空事件之后。SQLite 删除期间收到的旧隧道更新会暂存：清空成功则丢弃；清空失败时与清空瞬间的快照按连接 ID 合并（保留更新的终态和字节），随后随 `sessions-restored` 一起恢复。
+- 停止代理时，仍处于 `active` 的隧道会被标记为 `interrupted` 并通过 `encrypted-tunnel-upsert` 推送，避免永久活跃记录。
 
 ### 测试时间线（MCP）
 
@@ -2388,6 +2450,33 @@ type ShowLogFileOutput = string; // 日志文件的绝对路径
 - 调用时先确保日志目录与文件存在（不存在则创建），再通过 `tauri-plugin-opener` 的 `reveal_item_in_dir` 在文件管理器中定位该文件（macOS Finder / Windows Explorer / Linux 文件管理器）
 - 目录创建、文件准备或 reveal 失败时返回错误字符串，前端以 Snackbar 提示
 
+### `get_update_proxy`
+
+解析应用内更新应使用的系统显式代理，供 `tauri-plugin-updater` 的 `check({ proxy })` 使用。
+
+`tauri-plugin-updater` 自建的 `reqwest` 客户端只读取 `HTTP(S)_PROXY` 环境变量，不会自动沿用 Windows/macOS 的系统代理。在必须经系统代理才能访问 GitHub 的网络里（典型如本机 Clash 类客户端把系统代理设为 `127.0.0.1:7897`），浏览器下载很快，而应用内更新直连 GitHub 会慢到几乎不可用。前端在每次检查更新前调用本命令，把返回值作为 `proxy` 传给 updater；同一次 `check` 产出的更新句柄在后续下载时复用它。
+
+请求：无参数。
+
+响应：
+
+```ts
+type GetUpdateProxyOutput = string | null; // 例如 "http://127.0.0.1:7897"；null 表示直连
+```
+
+平台实现：
+
+- Windows：读取 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyEnable` / `ProxyServer`，支持 `host:port` 与 `http=...;https=...` 两种写法（优先 `https=`）；`ProxyEnable=0`、仅配置 `AutoConfigURL`（PAC）、仅 `socks=` 时返回 `null`。
+- macOS：解析 `scutil --proxy` 的 `HTTPEnable`/`HTTPProxy`/`HTTPPort` 与 `HTTPSEnable`/`HTTPSProxy`/`HTTPSPort`（优先 HTTPS）；仅 SOCKS 或仅 PAC 时返回 `null`。
+- Linux：依次读取 `https_proxy`、`HTTPS_PROXY`、`http_proxy`、`HTTP_PROXY`、`all_proxy`、`ALL_PROXY` 环境变量。
+
+约束：
+
+- 返回值一定是 `http`/`https` 代理 URL。updater 的 reqwest 构建未启用 SOCKS 传输，返回 SOCKS 地址只会让下载失败，因此视为直连。
+- 当代理是回环地址且端口等于当前工作区代理端口（即 AIProxy 自身监听端口）时返回 `null`：updater 只信任 WebPKI 根证书，AIProxy 动态签发的站点证书会让下载失败，而且绕回自身没有意义。
+- 代理 URL 含凭据时，日志只记录脱敏后的值。
+- 探测失败（注册表 / `scutil` / 环境变量不可读）返回 `null`，不得阻塞或报错中断更新流程。
+
 ## 6.14 Agent Access / MCP Commands — `已实现（读取 + 受控操作 + 限时授权 + 受控诊断 + 代理内发送 + 自动化实验，工具契约 4.1）`
 
 Agent Access 让 Codex、Claude Code、Cursor 等本地 Agent 通过 `aiproxy-mcp` stdio sidecar 读取已持久化流量，并按权限分组执行桌面控制。配置和审计文件位于 `aiproxy_db::connection::resolve_db_dir()`：
@@ -3357,7 +3446,10 @@ type SessionRemoveEvent = string;
 ### `sessions-cleared`
 
 ```ts
-type SessionsClearedEvent = void;
+type SessionsClearedEvent = {
+  /** 后端执行本次清空时记录的 RFC 3339 cutoff；前端不得改用事件接收时刻。 */
+  encryptedTunnelCutoff: string;
+};
 ```
 
 ### `sessions-restored`
@@ -3372,9 +3464,26 @@ type SessionsRestoredEvent = SessionSummary[];
 type SessionsRemovedEvent = string[];
 ```
 
+### `encrypted-tunnel-upsert`
+
+盲转发 CONNECT 隧道的完整快照。同一 `id` 会多次出现：拨号前 `active`、拨号成功补 `connectMs`、转发期间按约 1 秒合并字节、结束时进入终态。前端必须按连接 ID 合并，不能把快照当作一次性事件。
+
+```ts
+type EncryptedTunnelUpsertEvent = EncryptedTunnelSummary;
+```
+
+### `encrypted-tunnels-removed`
+
+运行时缓存达到上限后回收的隧道 ID 列表。前端收到后同步移除；这些 ID 之后的迟到快照必须被忽略。
+
+```ts
+type EncryptedTunnelsRemovedEvent = string[];
+```
+
 前端批量化行为：
 
 - `SessionsPage` 对 `session-upsert` 事件采用 100ms 缓冲窗口进行批量合并
+- `encrypted-tunnel-upsert` 使用同一 100ms 周期按连接 ID 合并；迟到的命令快照或乱序快照以 `lastActivityAt` 较新者、终态粘滞、字节数取最大值处理
 - 同一窗口内的多个 upsert 事件会合并为一次状态更新，避免高频事件（如突发流量）触发逐事件的 UI 刷新
 - 批量刷新时同步更新 Zustand 容器状态和 React Query 缓存
 
@@ -3383,6 +3492,8 @@ type SessionsRemovedEvent = string[];
 - `clear_sessions` 确认后立即触发 `sessions-cleared`（先于 SQLite 删除提交，列表因此即时清空）；若随后的数据库删除失败，则再触发 `sessions-restored`（携带仍然存活的摘要列表），前端据此重建列表
 - `delete_sessions` 按 id 批量删除会话后触发 `sessions-removed`（回显请求的 id 列表）
 - `delete_sessions_except` 批量移除会话后触发 `sessions-removed`
+- 一次 `clear_sessions` 会同时清空 Encrypted 隧道缓存；`sessions-cleared` 携带后端生成的 `encryptedTunnelCutoff`，前端用它完成清空并拒绝早于 cutoff 开始的迟到快照，不能使用较晚的本地事件接收时刻。清空失败时后端先发 `sessions-restored`，再逐条重发 `encrypted-tunnel-upsert` 恢复隧道快照
+- 代理停止/重启时，所有仍为 `active` 的隧道被标记为 `interrupted` 并逐条触发 `encrypted-tunnel-upsert`
 
 ## 7.2 断点事件 — `已实现`
 
