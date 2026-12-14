@@ -94,10 +94,14 @@ A caption under the title reflects the active mode ("Decrypting everything excep
 
 The exclude list ships with recommended entries for services that commonly use certificate binding (for example iCloud and TikTok). Workspaces that never configured SSL proxying start with those recommendations enabled, and **Save** stays disabled until the recommendations have loaded — so built-in protections can't be dropped by accident. Click **Restore Recommended** to restore them (it also re-enables the exclude list). Long lists scroll inside a fixed-height container. Click **Save** to apply; a running proxy restarts automatically.
 
+While "Intercept only the Include list" is on, hosts that match no enabled Include entry appear in the **Encrypted** group on the [Sessions](./sessions.md) page (aggregated by `host:port`, with an Overview showing connection counters and why they were not decrypted); right-click an entry to **Add to Include list**. Hosts covered by Exclude, disabled through per-host SSL decryption, or captured with global SSL decryption off do not appear there. Policy changes only affect new connections; existing Encrypted statistics are kept.
+
 ## Software updates
 
 - **Check for Updates**: manually check GitHub Releases for a new version — also reachable from the update icon button in the top bar and **Help → Check for Updates** (Windows/Linux menu)
 - With a new version available, click **Install & Restart** to download a signed update and auto-restart; download progress is shown. If the download or install fails, an error message with the failure reason is shown and you can click again to retry
+- Checks and downloads follow the **explicit system proxy**: the proxy server enabled in Windows Internet Options, the HTTP/HTTPS proxy in macOS network settings, or the `https_proxy` / `http_proxy` environment variables on Linux. This keeps the in-app route to GitHub identical to the browser's. Without an explicit proxy, with a PAC script, or when the proxy points at AIProxy's own listener port, updates connect directly
+- If in-app downloads are much slower than downloading the same GitHub asset in a browser, the app is usually not taking the proxy route: confirm the system proxy is enabled (on Linux, export `https_proxy` for the session), then check for updates again — or download the installer from GitHub Releases manually
 
 ## About
 
