@@ -488,6 +488,15 @@ export const enMessages = {
       clientCodexMeta: "User-level configuration",
       clientCursor: "Cursor",
       clientCursorMeta: "User-level configuration · reload Cursor after connecting",
+      clientAntigravity: "Google Antigravity",
+      clientAntigravityHint:
+        "Google Antigravity uses the shared user-level MCP configuration at ~/.gemini/config/mcp_config.json for its App, CLI, and IDE. One-click setup merges the aiproxy entry; reload Antigravity afterwards.",
+      clientAntigravityMeta: "User-level configuration · reload Antigravity after connecting",
+      clientDeepSeekHarness: "DeepSeek Harness",
+      clientDeepSeekHarnessHint:
+        "DeepSeek Harness reads MCP servers from $DSH_HOME/cordis.patch.yml (default ~/.dsh/cordis.patch.yml). One-click setup adds an AIProxy-managed insert block and leaves other patches and comments intact; reload DeepSeek Harness afterwards.",
+      clientDeepSeekHarnessMeta:
+        "User-level configuration · reload DeepSeek Harness after connecting",
       clientStatusConnected: "Configured",
       clientStatusNeedsUpdate: "Update needed",
       clientStatusNotConnected: "Not configured",
@@ -1564,6 +1573,12 @@ export const enMessages = {
       adbProxyAddressHint: "Android proxy address that will be written: {{proxyAddress}}",
       adbProxyBody:
         "If your Android phone is connected over USB and USB debugging is enabled, you can write or clear the system HTTP proxy directly through ADB instead of opening Wi-Fi proxy settings manually.",
+      adbProxyPermissionDeniedClear:
+        'The Android device refused the ADB system-settings change (missing WRITE_SECURE_SETTINGS permission). In Developer options, enable the switch that lets USB debugging modify system settings (names vary by vendor and OS version: Xiaomi/Redmi usually call it "USB debugging (Security settings)", OPPO/OnePlus/realme call it "Disable permission monitoring"), then retry. Or turn the proxy off manually under WLAN → current network → Proxy on the phone.',
+      adbProxyPermissionDeniedSet:
+        'The Android device refused the ADB system-settings change (missing WRITE_SECURE_SETTINGS permission). In Developer options, enable the switch that lets USB debugging modify system settings (names vary by vendor and OS version: Xiaomi/Redmi usually call it "USB debugging (Security settings)", OPPO/OnePlus/realme call it "Disable permission monitoring"), then retry. Or connect the phone to the same Wi-Fi and set WLAN → current network → Proxy → Manual to host {{host}} and port {{port}}.',
+      adbProxyPermissionHint:
+        "Some vendor ROMs require you to allow USB debugging to modify system settings in Developer options first; otherwise the system rejects the ADB proxy write and you can configure the proxy manually in the phone's WLAN settings.",
       adbProxyRequiresLocalIp:
         "Detect a local network IP first before setting the Android proxy through ADB.",
       adbProxyRequiresRunningProxy:
@@ -1807,9 +1822,30 @@ export const enMessages = {
         ios_simulator: "iOS Simulator tooling (xcrun)",
       },
     },
-    tabs: {
-      desktop: "Desktop Certificate",
-      mobile: "Mobile Setup",
+    targetPicker: {
+      ariaLabel: "Choose a capture target",
+      title: "Where do you want to capture traffic?",
+      description:
+        "Choose a target, then follow its guide. This computer and mobile devices share the same root certificate.",
+      desktop: {
+        title: "Capture on this computer",
+        description: "Browsers and desktop apps",
+      },
+      mobile: {
+        title: "Capture on phone or emulator",
+        description: "Real devices and emulators · QR / USB",
+      },
+      status: {
+        checking: "Checking...",
+        ready: "Ready",
+        pendingTrust: "Not trusted",
+        notGenerated: "Not generated",
+      },
+      mobileCallout: {
+        title: "Also capturing from a phone or emulator?",
+        description: "Mobile devices need their own certificate install and proxy setup.",
+        action: "Set up phone capture",
+      },
     },
     workflow: {
       generate: "Generate",
@@ -2922,7 +2958,7 @@ export const enMessages = {
     title: "Finish these before capturing from a phone or emulator",
     gaps: {
       certGenerated: "Generate the root certificate",
-      certGeneratedHint: "Switch to the Desktop tab and generate it first.",
+      certGeneratedHint: "Switch to Capture on this computer and generate it first.",
       proxyRunning: "Start the proxy",
       proxyRunningHint: "Start the proxy from the status bar so the phone can reach it.",
       localIp: "Use a network with a local IP",

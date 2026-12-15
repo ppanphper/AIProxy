@@ -480,6 +480,14 @@ export const zhCNMessages: Messages = {
       clientCodexMeta: "用户级配置",
       clientCursor: "Cursor",
       clientCursorMeta: "用户级配置 · 连接后重新加载 Cursor",
+      clientAntigravity: "Google Antigravity",
+      clientAntigravityHint:
+        "Google Antigravity 的 App、CLI 和 IDE 共用用户级 MCP 配置 ~/.gemini/config/mcp_config.json。一键配置会合并 aiproxy 条目，完成后重新加载 Antigravity 即可。",
+      clientAntigravityMeta: "用户级配置 · 连接后重新加载 Antigravity",
+      clientDeepSeekHarness: "DeepSeek Harness",
+      clientDeepSeekHarnessHint:
+        "DeepSeek Harness 从 $DSH_HOME/cordis.patch.yml（默认 ~/.dsh/cordis.patch.yml）读取 MCP 服务。一键配置会追加由 AIProxy 管理的 insert 段，并保留其他 patch 与注释；完成后重新加载 DeepSeek Harness 即可。",
+      clientDeepSeekHarnessMeta: "用户级配置 · 连接后重新加载 DeepSeek Harness",
       clientStatusConnected: "已配置",
       clientStatusNeedsUpdate: "需更新",
       clientStatusNotConnected: "未配置",
@@ -1500,6 +1508,12 @@ export const zhCNMessages: Messages = {
       adbProxyAddressHint: "当前将写入 Android 代理地址：{{proxyAddress}}",
       adbProxyBody:
         "如果 Android 手机通过 USB 连接到电脑，并且已开启 USB 调试，你可以直接通过 ADB 写入或清除系统 HTTP 代理，不必再手动进入 Wi-Fi 代理设置。",
+      adbProxyPermissionDeniedClear:
+        "Android 设备拒绝了通过 ADB 修改系统设置（缺少 WRITE_SECURE_SETTINGS 权限）。请在开发者选项中开启允许 USB 调试修改系统设置的开关（名称因厂商和系统版本而异，小米/红米通常为「USB 调试（安全设置）」，OPPO/一加/realme 通常为「禁止权限监控」），然后重试；或到手机的 WLAN → 当前网络 → 代理中手动关闭代理。",
+      adbProxyPermissionDeniedSet:
+        "Android 设备拒绝了通过 ADB 修改系统设置（缺少 WRITE_SECURE_SETTINGS 权限）。请在开发者选项中开启允许 USB 调试修改系统设置的开关（名称因厂商和系统版本而异，小米/红米通常为「USB 调试（安全设置）」，OPPO/一加/realme 通常为「禁止权限监控」），然后重试；或让手机与电脑连接同一 Wi-Fi，在手机的 WLAN → 当前网络 → 代理 → 手动中填写主机 {{host}}、端口 {{port}}。",
+      adbProxyPermissionHint:
+        "部分厂商系统需要先在开发者选项中允许 USB 调试修改系统设置，否则 ADB 写入代理会被系统拒绝；此时可在手机 WLAN 设置中手动配置代理。",
       adbProxyRequiresLocalIp: "需要先检测到本机局域网 IP，才能通过 ADB 设置 Android 代理。",
       adbProxyRequiresRunningProxy: "请先启动代理，之后才能通过 ADB 把 Android 代理指向当前电脑。",
       adbProxyTitle: "ADB 代理快捷设置",
@@ -1732,9 +1746,29 @@ export const zhCNMessages: Messages = {
         ios_simulator: "iOS 模拟器工具链(xcrun)",
       },
     },
-    tabs: {
-      desktop: "桌面证书",
-      mobile: "移动端设置",
+    targetPicker: {
+      ariaLabel: "选择抓包对象",
+      title: "你要抓哪里的流量？",
+      description: "选择后按对应引导完成配置；本机与手机共用同一张根证书。",
+      desktop: {
+        title: "本机抓包",
+        description: "浏览器与桌面应用",
+      },
+      mobile: {
+        title: "手机抓包",
+        description: "真机与模拟器 · 扫码 / USB",
+      },
+      status: {
+        checking: "检查中...",
+        ready: "已就绪",
+        pendingTrust: "待信任",
+        notGenerated: "未生成",
+      },
+      mobileCallout: {
+        title: "还要抓手机或模拟器的流量？",
+        description: "手机端需要单独安装证书并设置代理。",
+        action: "配置手机抓包",
+      },
     },
     workflow: {
       generate: "生成证书",
@@ -2798,7 +2832,7 @@ export const zhCNMessages: Messages = {
     title: "手机/模拟器抓包前请先完成",
     gaps: {
       certGenerated: "生成根证书",
-      certGeneratedHint: "先切到「桌面」标签生成证书。",
+      certGeneratedHint: "先切到「本机抓包」生成根证书。",
       proxyRunning: "启动代理",
       proxyRunningHint: "从状态栏启动代理,手机才能连上。",
       localIp: "使用有局域网 IP 的网络",

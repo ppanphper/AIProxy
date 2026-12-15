@@ -266,7 +266,7 @@ Sessions polling returns captured sessions
    (Encrypted tunnels are cleared with sessions in the same operation)
 ```
 
-**事件批处理（M1）：** `SessionsPage` 现在直接订阅会话事件，使用 100ms 批处理缓冲区。`useSessionEvents` hook 已废弃。单次批处理刷新中，容器状态和 React Query 缓存同时更新。
+**事件批处理（M1）：** `useSessionEvents`（由 `AppShell` 挂载）订阅会话事件，`session-upsert` 与 `session-remove` 共用 100ms 批处理缓冲区。单次批处理刷新中，容器状态和 React Query 缓存同时更新。
 
 **搜索/筛选防抖（M1）：** SessionExplorer 全字段搜索输入和 WS Messages 搜索输入均使用 `useDebouncedValue` hook（150ms 延迟），避免高频输入触发不必要的重新渲染或查询。全字段搜索词随会话容器存储（`searchValue`），切换容器各自保留。
 
@@ -1033,25 +1033,34 @@ User clicks Export in Sessions header
 
 ### 7.1 页面目标
 
-让用户完成 HTTPS 解密前的环境准备和风险理解。
+让用户完成 HTTPS 解密前的环境准备和风险理解。手机抓包是一级场景：进入证书页先在本机与手机/模拟器之间选择抓包对象。
 
 ### 7.2 低保真线框
 
 ```text
 [Certificates Page]
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ Title: Certificates                                                         │
+│ 你要抓哪里的流量？                                                            │
+│ ┌───────────────────────────────┐ ┌────────────────────────────────────────┐ │
+│ │ [电脑] 本机抓包    [待信任] ✓ │ │ [手机] 手机抓包                     ✓  │ │
+│ │        浏览器与桌面应用        │ │        真机与模拟器 · 扫码 / USB       │ │
+│ └───────────────────────────────┘ └────────────────────────────────────────┘ │
 ├──────────────────────────────────────────────────────────────────────────────┤
+│ (本机抓包面板，默认)                                                          │
 │ [Certificate Status Card]                                                   │
 │ Root Certificate: Present / Missing                                         │
 │ Trusted: Yes / No                                                           │
 │ Fingerprint: ...                                                            │
 │ (Generate) (Install Certificate) (Refresh Status) (Remove Certificate)      │
 │ ── Remove Confirm Dialog；结果 Alert（success / partial+手动命令 / error）    │
-├──────────────────────────────────────────────────────────────────────────────┤
+│ [MobileCaptureCallout]（证书已信任后）还要抓手机或模拟器？ [配置手机抓包 →]     │
 │ [Installation Guide]                                                        │
 │ Windows Steps | macOS Steps | Linux Steps（Linux 含 Debian 与 Fedora 两套）   │
-├──────────────────────────────────────────────────────────────────────────────┤
+│ [Risk / FAQ]（MITM 设计说明 / 如何恢复 / 证书锁定）                           │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+(手机抓包面板，?tab=mobile)
+┌──────────────────────────────────────────────────────────────────────────────┐
 │ [Mobile Setup Card]                                                         │
 │ Local IP: [192.168.x.x ▾]     Proxy Port: 8888   （多地址时下拉可切换）        │
 │ Wi-Fi Proxy: 192.168.x.x:8888                                              │
@@ -1060,8 +1069,6 @@ User clicks Export in Sessions header
 │ └──────────────────┘                                                        │
 │ [Verify Phone Traffic Card]（基线快照 + 实时检测新会话）                      │
 │ iOS Guide | Android Guide | HarmonyOS Guide                                 │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ [FAQ / Risk Notes]（MITM 设计说明 / 如何恢复 / 证书锁定）                     │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -1069,22 +1076,30 @@ User clicks Export in Sessions header
 
 ```text
 CertificatesPage
-├─ DesktopCertificateTab（status card + generate/install/refresh/remove）
-│  ├─ DiagnosticsCard
-│  ├─ ConfirmDialog（移除确认，不可逆 → 不提供「不再确认」）
-│  └─ RemoveFeedbackAlert（success / partial+manualCommands / error）
-├─ PlatformTrustGuide（当前平台步骤 + 展开“其他平台”）
-├─ CertificateRiskNotes
-├─ MobileSetupTab
-│  ├─ IosQuickActionsPanel
-│  ├─ AndroidQuickActionsPanel
-│  ├─ HarmonyQuickActionsPanel
-│  ├─ NetworkInfoPanel（Local IP 行内 Select，多地址时可切换）
-│  ├─ QrCodePanel
-│  ├─ MobileTrafficCheckCard（验证手机流量闭环）
-│  └─ MobileDeviceGuide
+├─ CaptureTargetSelector（两张整卡可点的选择卡片；value 来自 ?tab=）
+│  ├─ 本机抓包卡片（ComputerRounded + 说明 + 证书状态 Chip + 选中勾）
+│  └─ 手机抓包卡片（PhoneIphoneRounded + 说明 + 选中勾）
+├─ 本机抓包面板（role=tabpanel，默认）
+│  ├─ DesktopCertificateTab（status card + generate/install/refresh/remove）
+│  │  ├─ DiagnosticsCard
+│  │  ├─ ConfirmDialog（移除确认，不可逆 → 不提供「不再确认」）
+│  │  └─ RemoveFeedbackAlert（success / partial+manualCommands / error）
+│  ├─ MobileCaptureCallout（status.trusted 后出现；点击写入 ?tab=mobile）
+│  ├─ PlatformTrustGuide（当前平台步骤 + 展开“其他平台”）
+│  └─ CertificateRiskNotes
+├─ 手机抓包面板（role=tabpanel，?tab=mobile）
+│  └─ MobileSetupTab
+│     ├─ IosQuickActionsPanel
+│     ├─ AndroidQuickActionsPanel
+│     ├─ HarmonyQuickActionsPanel
+│     ├─ NetworkInfoPanel（Local IP 行内 Select，多地址时可切换）
+│     ├─ QrCodePanel
+│     ├─ MobileTrafficCheckCard（验证手机流量闭环）
+│     └─ MobileDeviceGuide
 └─ BottomStatusStrip
 ```
+
+> 抓包对象是页面级一级选择，不再使用小号文字标签页：选中卡片同时具备 `primary.main` 描边、浅色底与勾选图标；切换用 `replace` 写回 URL（手机为 `?tab=mobile`，本机省略 `tab`）并清除 `?panel=`。`?tab=mobile&panel=ios|android|harmony` 深链保持可用，用户切换后清除 `panel`。本机证书已信任时，本机面板显示 `MobileCaptureCallout` 引导到手机抓包。
 
 > 移动端设备扫描（`IosQuickActionsPanel` / `AndroidQuickActionsPanel` / `HarmonyQuickActionsPanel`）为**静默自动探测**：进入面板时立即自动发起设备/模拟器查询。各面板用 `userRefreshed` 标志区分「自动/后台探测」与「用户主动刷新」：探测失败（未安装对应工具链 Xcode simctl / adb / hdc 等）时**静默降级**——只显示中性「点击刷新设备」提示，不弹红色「设备检测失败」，避免打扰未安装工具链或无该平台抓包需求（如纯网页抓包）的用户；只有用户主动点击「刷新」后查询仍失败，才在面板内显示错误。
 
@@ -1094,6 +1109,10 @@ CertificatesPage
 
 ```ts
 type CertificatesPageState = {
+  route: {
+    captureTarget: "desktop" | "mobile"; // 来自 ?tab=mobile；缺省 desktop
+    mobilePanel?: "ios" | "android" | "harmony"; // ?panel= 深链定位
+  };
   query: {
     loadingStatus: boolean;
     loadingLocalIp: boolean;
@@ -1210,7 +1229,7 @@ type SettingsPageState = {
 - 让 Agent 在具体动作发生时请求限时授权，并让用户随时查看、撤销或立即收回控制
 - 让用户管理 Map Local 批准根目录与两个独立的精确 origin 白名单
 - 让用户配置格式识别、稳定哈希和自定义敏感字段
-- 为 Codex、Claude Code、Cursor 提供一键连接（写 MCP 配置 + 安装 Skill）与断开
+- 为 Codex、Claude Code、Cursor、Google Antigravity、DeepSeek Harness 提供一键连接（写 MCP 配置 + 安装 Skill）与断开
 - 提供「验证连接」：真实 MCP 握手、工具调用与逐项检查结果
 - 展示仅含元数据的审计日志
 
@@ -1232,7 +1251,9 @@ AgentAccessSection
 │  ├─ BodyDisabledNotice (已连接且 readBodies 关闭时)
 │  ├─ AgentClientRow Codex
 │  ├─ AgentClientRow Claude Code
-│  └─ AgentClientRow Cursor
+│  ├─ AgentClientRow Cursor
+│  ├─ AgentClientRow Google Antigravity
+│  └─ AgentClientRow DeepSeek Harness
 │     ├─ primary Connect / Update / Reconnect
 │     └─ overflow menu (config only / Skill only / manual setup / disconnect)
 ├─ PermissionsCard
