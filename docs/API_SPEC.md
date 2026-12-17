@@ -2555,6 +2555,7 @@ type AgentAccessSettings = {
   sidecarPath?: string | null;
   sidecarAvailable: boolean;
   sidecarVersion?: string | null;
+  captureCliPath?: string | null; // 同目录 aiproxy-capture 存在时返回其路径，否则为 null
   clients: AgentClientInfo[];
 };
 
@@ -2582,6 +2583,7 @@ type AgentClientInfo = {
 - `automationApprovedRoots` 最多 10 个，只能通过 `pick_automation_approved_root` 的原生文件夹选择器添加；`automationApprovedRootStatuses` 返回路径当前是否存在且为目录，失效路径不会被静默删除。
 - `proxiedVerificationOrigins` 与 `automationCrossHostOrigins` 是两个独立的精确 origin 白名单；只接受 `http` / `https`，保存时规范化、排序、去重，每次最多 50 个。首版 `automationCrossHostOrigins` 仅预留给后续 Map Remote 写入。
 - `clients` 生成可复制片段；实际写入由 `install_agent_client_config` 完成。
+- `sidecarPath` 依次取 `AIPROXY_MCP_PATH` 或桌面可执行文件同目录的 `aiproxy-mcp`；`captureCliPath` 始终只解析桌面可执行文件同目录的 `aiproxy-capture`，不受 `AIPROXY_MCP_PATH` 影响，也不检查版本或启动进程。文件缺失时返回 `null`。
 - 桌面端启动时会自动升级带 `<!-- aiproxy-managed-skill: v1 -->` 标记且版本不高于内置版本的 Skill；缺失文件不创建，自定义 Skill 不覆盖，安装版本更高时保留。自动升级失败只记录结构化日志，客户端状态继续显示 `需更新`，由用户在设置中重试。
 - Cursor 目标为 `~/.cursor/mcp.json`，使用标准 `mcpServers` 结构且不写 `type` 字段。
 - Codex 目标为 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）。
@@ -2968,9 +2970,24 @@ type AgentAuditLog = {
 };
 ```
 
+### 独立抓包 CLI 与 MCP 只读契约
+
+`aiproxy-capture --data-dir <绝对路径> <子命令>` 仅操作独立数据目录。成功返回 0，参数、启动、写入或收尾失败在 stderr 报错并非零退出。stdout 使用单行 JSON。Windows 上 `init`、`run` 的 `dataDir` 与 `ca init` 的 `certPath` 对普通本地盘符路径使用可直接粘贴的形式；必须保留扩展前缀的特殊路径不做强制转换。
+
+| 子命令 | 行为 |
+| --- | --- |
+| `init` | 初始化空目录，创建 `.aiproxy-headless`、数据库和 Body 目录，输出 `dataDir`。重复执行保留历史及权限。 |
+| `agent-access enable` / `agent-access disable` | 开关只读访问并返回 `enabled`，默认关闭，允许在抓包期间执行，下一次调用重新读配置。 |
+| `ca init` | 生成或复用专用根证书，输出 `certPath`，不修改系统信任。 |
+| `run [--port 8888] [--intercept-host HOST]...` | 仅绑定 `127.0.0.1`，端口 0 由 OS 分配。默认 CONNECT 透传；仅解密明确列出的主机，内置排除优先，校验上游证书。就绪输出 `{"event":"ready","proxyUrl":"http://127.0.0.1:8888","dataDir":"/absolute/path"}`。Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break 停止监听并限时排空写入。 |
+
+`aiproxy-mcp --data-dir <同一目录>` 在独立模式下仅接受该目录内的权限配置。`tools/list` 与 `tools/call` 使用同一清单：`get_app_status`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`compare_sessions`、`get_insights`。未授权返回 `AGENT_ACCESS_DISABLED`，清单外工具返回 `FEATURE_NOT_AVAILABLE`。始终禁止原文权限、临时授权和控制写入，沿用 4.1 的输出预算、脱敏与元数据审计。
+
+独立模式 `get_app_status.data`：`runtimeKind: "headless"`、`appRunning: false`（无桌面）、`controlAvailable: false`，`capture` 含 `status`、`updatedAt` 和 `proxyUrl`（停止或过期时为 null）。每 30 秒更新心跳；正常停止为 `stopped`，缺失、无效或超过 120 秒的心跳为 `unknown`，历史会话仍可查询。下文关于自动拉起、审批和控制的约定只适用于桌面模式。
+
 ### MCP stdio tool contract
 
-`aiproxy-mcp` 当前工具契约版本为 `4.1`，共 41 个工具：
+`aiproxy-mcp` 当前工具契约版本为 `4.1`。下列分组对应[桌面模式工具注册](../crates/mcp-server/src/server.rs)，独立模式仅开放[只读子集](#独立抓包-cli-与-mcp-只读契约)。
 
 - 11 个读取工具：`list_workspaces`、`search_sessions`、`wait_for_sessions`、`get_session`、`get_session_body`、`get_session_fields`、`search_session_fields`、`get_websocket_messages`、`get_insights`、`compare_sessions`、`export_session_as_curl`。
 - 2 个只读诊断工具：`get_app_status`、`diagnose_ai_proxy_issue`。
@@ -2978,6 +2995,7 @@ type AgentAuditLog = {
 - 13 个受权限保护的控制工具：`configure_workspace`、`start_capture`、`stop_capture`、`set_system_proxy`、`generate_certificate`、`open_certificate_installer`、`remove_certificate_trust`、`clear_sessions`、`delete_sessions`、`replay_session`、`send_request`、`create_agent_rule`、`remove_agent_rules`。
 - 11 个自动化工具（4 个只读、6 个写工具及 1 个支持预览与写入的工具）：`list_automation_resources`、`get_automation_resource`、`validate_automation_plan`、`apply_automation_plan`、`verify_automation_change`、`get_automation_change`、`rollback_automation_change`、`clear_agent_automation`、`create_session_patch`、`extend_session_patch`、`wait_for_session_patch`。
 - 3 个弱网工具：`get_throttle_status`、`set_throttle_profile`、`set_throttle_endpoint`。
+- [测试时间线](#测试时间线mcp)的读取工具为 `list_test_timelines`、`list_test_case_markers`、`list_test_case_requests`，写入工具为 `create_test_timeline`、`mark_test_case`、`finish_test_timeline`。
 
 `v4.0` 是同步升级的破坏性工具合约：`apply_automation_plan` 只接受 `{planId}`，`create_session_patch` 同时承担单字段与多字段改写，`extend_session_patch` 与 `wait_for_session_patch` 取代旧续期 / 等待工具，退役的三个旧工具名不再注册。`get_session_body` 的 `findKeys` / `part="both"` 与 `compare_sessions.ignoreHeaders` 保持 v3.4 形态。`v4.1` 是 additive 升级，只新增 `send_request`，不改变既有工具参数与结果。
 

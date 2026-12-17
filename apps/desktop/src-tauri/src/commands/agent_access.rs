@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use toml_edit::{value, Array, DocumentMut, Item, Table};
 
 const SKILL_MARKER: &str = "<!-- aiproxy-managed-skill: v1 -->";
-const AGENT_SKILL_VERSION: &str = "4.3";
+const AGENT_SKILL_VERSION: &str = "4.4";
 const SKILL_CONTENT: &str = include_str!("../../resources/agent-skill/aiproxy/SKILL.md");
 const MAX_AUDIT_ENTRIES: usize = 200;
 const DEEPSEEK_HARNESS_MCP_ID: &str = "mcp-aiproxy";
@@ -34,6 +34,9 @@ pub enum AgentClient {
     Claude,
     Cursor,
     Antigravity,
+    // The shared contract uses the all-lowercase "deepseek"; generic camelCase
+    // conversion would otherwise produce "deepSeekHarness".
+    #[serde(rename = "deepseekHarness")]
     DeepSeekHarness,
 }
 
@@ -77,6 +80,7 @@ pub struct AgentAccessSettings {
     pub sidecar_path: Option<String>,
     pub sidecar_available: bool,
     pub sidecar_version: Option<String>,
+    pub capture_cli_path: Option<String>,
     pub clients: Vec<AgentClientInfo>,
 }
 
@@ -1303,6 +1307,8 @@ fn build_settings() -> Result<AgentAccessSettings, String> {
         .path
         .as_deref()
         .and_then(|path| run_sidecar(path, &["--version"]).version);
+    // AIPROXY_MCP_PATH only overrides the MCP server. Never probe or start the CLI here.
+    let capture_cli = resolve_bundled_binary("aiproxy-capture");
 
     let clients = [
         AgentClient::Codex,
@@ -1349,6 +1355,10 @@ fn build_settings() -> Result<AgentAccessSettings, String> {
         sidecar_path: sidecar.path.map(|path| path.display().to_string()),
         sidecar_available: sidecar.available,
         sidecar_version,
+        capture_cli_path: capture_cli
+            .path
+            .filter(|_| capture_cli.available)
+            .map(|path| path.display().to_string()),
         clients,
     })
 }
@@ -1383,16 +1393,21 @@ fn resolve_sidecar_path() -> SidecarResolution {
         };
     }
 
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            return SidecarResolution {
-                path: None,
-                available: false,
-                error: Some(format!("resolve desktop executable: {error}")),
-            }
-        }
-    };
+    resolve_bundled_binary("aiproxy-mcp")
+}
+
+fn resolve_bundled_binary(name: &str) -> SidecarResolution {
+    match std::env::current_exe() {
+        Ok(executable) => bundled_binary_next_to(&executable, name),
+        Err(error) => SidecarResolution {
+            path: None,
+            available: false,
+            error: Some(format!("resolve desktop executable: {error}")),
+        },
+    }
+}
+
+fn bundled_binary_next_to(executable: &Path, name: &str) -> SidecarResolution {
     let Some(parent) = executable.parent() else {
         return SidecarResolution {
             path: None,
@@ -1400,17 +1415,12 @@ fn resolve_sidecar_path() -> SidecarResolution {
             error: Some("desktop executable has no parent directory".to_string()),
         };
     };
-    let name = if cfg!(windows) {
-        "aiproxy-mcp.exe"
-    } else {
-        "aiproxy-mcp"
-    };
-    let path = parent.join(name);
+    let path = parent.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let available = path.is_file();
     SidecarResolution {
         error: (!available).then(|| {
             format!(
-                "aiproxy-mcp sidecar is missing next to the desktop executable: {}",
+                "{name} sidecar is missing next to the desktop executable: {}",
                 path.display()
             )
         }),
@@ -2231,6 +2241,60 @@ mod tests {
             .flatten()
             .filter(|row| is_deepseek_harness_aiproxy_row(row))
             .collect()
+    }
+
+    #[test]
+    fn client_identifiers_match_the_shared_contract() {
+        let cases = [
+            (AgentClient::Codex, "codex"),
+            (AgentClient::Claude, "claude"),
+            (AgentClient::Cursor, "cursor"),
+            (AgentClient::Antigravity, "antigravity"),
+            (AgentClient::DeepSeekHarness, "deepseekHarness"),
+        ];
+
+        for (client, expected) in cases {
+            let serialized = serde_json::to_string(&client).unwrap();
+            assert_eq!(serialized, format!("\"{expected}\""));
+            let round_trip: AgentClient = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(round_trip, client);
+
+            let input: InstallAgentClientConfigInput =
+                serde_json::from_value(json!({ "client": expected })).unwrap();
+            assert_eq!(input.client, client);
+        }
+    }
+
+    #[test]
+    fn capture_cli_is_resolved_next_to_the_desktop_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("AIProxy");
+        let cli = dir.path().join(if cfg!(windows) {
+            "aiproxy-capture.exe"
+        } else {
+            "aiproxy-capture"
+        });
+        std::fs::write(&cli, b"").unwrap();
+
+        let resolved = bundled_binary_next_to(&desktop, "aiproxy-capture");
+
+        assert!(resolved.available);
+        assert_eq!(resolved.path, Some(cli));
+    }
+
+    #[test]
+    fn bundled_mcp_does_not_stand_in_for_a_missing_capture_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("AIProxy");
+        let mcp = dir
+            .path()
+            .join(format!("aiproxy-mcp{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(mcp, b"").unwrap();
+
+        let resolved = bundled_binary_next_to(&desktop, "aiproxy-capture");
+
+        assert!(!resolved.available);
+        assert!(resolved.error.unwrap().contains("aiproxy-capture"));
     }
 
     #[test]

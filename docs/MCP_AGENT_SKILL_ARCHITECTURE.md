@@ -219,6 +219,8 @@ crates/mcp-server/
 
 ### 6.3 生命周期
 
+独立抓包接入例外：`--data-dir` 指向 `aiproxy-capture init` 创建的专用目录时，`.aiproxy-headless` 标记让 sidecar 仅提供会话分析和心跳状态，不发现或调用桌面控制工具，也不拉起桌面。授权只读取该目录的 `agent-access.json`，不接受外部配置提权。完整工具清单见 `API_SPEC.md` 的独立抓包契约。以下为桌面接入路径。
+
 1. Agent 客户端启动 `aiproxy-mcp`，传入可选 `--data-dir`、`--config`、`--log-level`。
 2. sidecar 解析数据目录，检查数据库、Body Store、权限配置和 schema 兼容性。
 3. sidecar 完成 MCP 初始化，声明 tools 能力。
@@ -944,7 +946,7 @@ Skill 不存放用户数据、API key 或抓包样本；示例只使用合成的
 ---
 name: aiproxy
 description: Analyze captured HTTP/WebSocket traffic and diagnose AIProxy failures through MCP. Use when the user mentions AIProxy, packet capture, proxy traffic, failing requests, latency regressions, header/body differences, Timing, WebSocket, AB experiment cohorts, setup/certificate/control-channel failures, or asks for evidence by sessionId. 当用户提到 AIProxy、抓包、网络请求、接口调试、Timing、WebSocket、AB 实验分组，或需要以 sessionId 为证据分析流量、排查 AIProxy 设置与连接故障时使用。
-version: 4.3
+version: 4.4
 mcpSchemaMin: 4.1
 ---
 
@@ -1174,10 +1176,10 @@ type AgentAccessStatus = {
 
 ### 12.1 sidecar 构建
 
-- 在 `crates/mcp-server` 中定义 `aiproxy-mcp` bin。
-- 在构建脚本中按目标平台生成 sidecar，并放到 Tauri `externalBin` 约定目录。
+- 在 `crates/mcp-server` 中定义 `aiproxy-mcp` bin，在 `crates/capture-cli` 中定义 `aiproxy-capture` bin。
+- 在构建脚本中按目标平台生成两个可执行文件，并放到 Tauri `externalBin` 约定目录，部署在桌面可执行文件同目录。
 - 不要使用普通 `resources` 代替可执行 sidecar。
-- 构建产物命名遵循 target triple，例如 `aiproxy-mcp-aarch64-apple-darwin`、`aiproxy-mcp-x86_64-pc-windows-msvc.exe`。
+- 构建产物命名遵循 target triple，例如 `aiproxy-mcp-aarch64-apple-darwin`、`aiproxy-mcp-x86_64-pc-windows-msvc.exe`，`aiproxy-capture` 使用相同规则。
 - 三个平台至少验证 x64；Apple Silicon / Windows ARM 是否纳入由发布矩阵决定，不能默认复用不存在的二进制。
 
 ### 12.2 Tauri 配置
@@ -1187,7 +1189,7 @@ type AgentAccessStatus = {
 ```json
 {
   "bundle": {
-    "externalBin": ["binaries/aiproxy-mcp"]
+    "externalBin": ["binaries/aiproxy-mcp", "binaries/aiproxy-capture"]
   }
 }
 ```
@@ -1401,7 +1403,7 @@ sequenceDiagram
 
 - [ ] `aiproxy-mcp` 在三端可启动并完成 MCP 握手。
 - [ ] 只读连接不会创建数据库、写表或执行迁移。
-- [ ] 41 个工具（11 个读取、2 个只读诊断、1 个 legacy 临时规则只读工具、13 个控制、11 个自动化、3 个弱网）契约稳定，schemaVersion 可验证。
+- [ ] 桌面模式与独立模式的 `tools/list` 分别符合 [MCP 工具契约](API_SPEC.md#mcp-stdio-tool-contract) 和[独立模式只读范围](API_SPEC.md#独立抓包-cli-与-mcp-只读契约)，`schemaVersion` 可验证。
 - [ ] `automation-changed`、三级验证、运行时 generation、资源级回滚和权限迁移有集成与 UI 回归。
 - [ ] `wait_for_sessions` watermark、失败筛选、cURL 导出、直连重放与临时 Agent 规则的权限、预算和清理语义有回归测试。
 - [ ] 诊断日志只来自白名单、受预算约束并二次脱敏；日志不可信，工具不导出完整日志包。
@@ -1532,7 +1534,7 @@ MVP 预计修改：
 
 已落地模块：
 
-- `crates/mcp-server`：41 个工具（11 个读取、2 个只读诊断、1 个 legacy 临时规则只读工具、13 个控制、11 个自动化、3 个弱网）、schema 4.1、`config`、`context`、`protocol`、`redaction`、`audit`、`server`、`tools/*`。
+- [crates/mcp-server](../crates/mcp-server/src/) 负责配置、上下文、协议、脱敏与审计。工具注册与独立模式白名单在 [server.rs](../crates/mcp-server/src/server.rs)，各领域实现见 [tools/](../crates/mcp-server/src/tools/)，包括测试时间线和弱网工具。
 - `crates/db`：`connection::open_read_only_database`、`inspect_schema`（含 session detail / WebSocket / workspace 列级检查）、`body_store::read_body_range`、session v2 cursor 搜索、Insights path/query 分组、`sessions::search_ws_messages_page`。
 - `apps/desktop/src-tauri/src/commands/agent_access.rs`：设置读取/保存（含脱敏策略）、doctor 诊断、真实 MCP 握手验证、Skill 安装、断开连接（配置备份 + 受管 Skill 清理）、审计读取。
 - `apps/desktop/src/pages/settings/sections/AgentAccessSection.tsx` 与 `apps/desktop/src/features/agent-access/*`。

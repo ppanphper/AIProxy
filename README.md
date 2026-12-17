@@ -12,6 +12,7 @@ AIProxy 是面向开发者的跨平台代理调试工具。基于 Tauri 2 + Rust
 
 [![CI](https://github.com/small-dream/AIProxy/actions/workflows/ci.yml/badge.svg)](https://github.com/small-dream/AIProxy/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/small-dream/AIProxy?label=release&color=2ea44f)](https://github.com/small-dream/AIProxy/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/small-dream/AIProxy/total?label=downloads&color=2ea44f)](https://github.com/small-dream/AIProxy/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#下载安装)
 [![MCP](https://img.shields.io/badge/MCP-Agent%20Ready-6f42c1)](#ai-agent-接入)
@@ -36,6 +37,18 @@ AIProxy 是面向开发者的跨平台代理调试工具。基于 Tauri 2 + Rust
 | HTTPS、WebSocket 与手机流量配置繁琐 | 系统代理接管、MITM 解密、证书二维码与多端抓包 |
 | 让 AI 分析请求前要反复导出 HAR、复制 cURL | Agent 通过 MCP 直接检索真实会话、提取字段、对比并引用 `sessionId` |
 | 担心抓包数据和自动化权限失控 | 数据留在本地；读取默认脱敏；写控制默认关闭；审计仅记录元数据 |
+
+## 终端与 CI 抓包
+
+从 Release 下载对应平台的 `aiproxy-headless` 压缩包，或运行 `cargo build --locked --release -p aiproxy-capture -p aiproxy-mcp`。将两个程序放在 PATH 中，用一个新的绝对路径替换 `DIR`：
+
+```text
+aiproxy-capture --data-dir DIR init
+aiproxy-capture --data-dir DIR agent-access enable
+aiproxy-capture --data-dir DIR run --port 0
+```
+
+测试客户端使用 stdout 中的 `proxyUrl`，MCP 客户端配置 `aiproxy-mcp --data-dir DIR`。无需运行桌面应用。HTTPS 默认透传，解密和权限设置见[无界面抓包指南](./apps/desktop/user-guides/zh-CN/agent-access.md)。
 
 ## AI Agent 接入
 
@@ -170,21 +183,29 @@ pnpm desktop:bundle:linux
 
 ## 项目结构
 
+参与开发时，从[协作规则](./AGENTS.md)选择涉及的目录，按[任务与调用链](./docs/ARCHITECTURE.md#12-ai-友好型目录结构)查找实现。工具没有自动加载项目规则时，可以复制[任务卡](./docs/AI_TASK_CARD.md)中的开工提示。
+
 ```text
 apps/desktop/      Tauri 2 + React 19 桌面应用
   src/             前端源码（页面、功能、组件、i18n）
   src-tauri/       Rust Tauri 外壳 + 代理集成
+  user-guides/     应用内双语帮助
 crates/            Rust 核心模块
-  proxy-core/      代理引擎（HTTP / HTTPS / WS 抓包、MITM）
-  rule-engine/     改写 / 映射 / 脚本规则执行
+  proxy-core/      抓包、请求转发、规则匹配与执行
+  rule-engine/     脚本规则编译与沙箱执行
   tls-manager/     证书颁发与 TLS 管理
   db/              SQLite 持久化层
+  capture-store/   桌面与独立抓包共用的存储转换
+  capture-cli/     独立抓包进程
   mcp-server/      面向 AI Agent 的本地 MCP Server
   agent-control/   Agent 控制共用的本地 IPC 协议
+  sys-util/        跨平台子进程辅助
 packages/          共享 TypeScript 包
   shared-types/    前后端共享契约
   ui-tokens/       设计令牌
-docs/              架构、设计、发布与用户文档
+  eslint-config/   共享 ESLint 配置
+  tsconfig/        共享 TypeScript 配置
+docs/              项目规范、架构决策、实施与发布记录
 scripts/           初始化、构建与发布脚本
 ```
 
@@ -210,6 +231,7 @@ scripts/           初始化、构建与发布脚本
 欢迎贡献！🎉
 
 - 阅读[贡献指南](./CONTRIBUTING.md)了解开发流程与提交规范。
+- 换人或换模型时用[任务卡](./docs/AI_TASK_CARD.md)交接。提交审查前对照[独立审查指南](./docs/AI_REVIEW.md)核实改动和证据。分享日志或截图前只保留必要的脱敏内容。
 - 参与本项目即表示同意遵守[行为准则](./CODE_OF_CONDUCT.md)。
 - 新手可以从 [`good first issue`](https://github.com/small-dream/AIProxy/labels/good%20first%20issue) 开始。
 - 安全漏洞请按[安全策略](./SECURITY.md)私下披露，**不要创建公开 issue**。
@@ -218,14 +240,9 @@ scripts/           初始化、构建与发布脚本
 <details>
 <summary><strong>贡献者质量校验</strong></summary>
 
-```bash
-pnpm lint         # 全仓 ESLint
-pnpm typecheck    # TypeScript 类型检查
-pnpm test         # 前端测试（Vitest）
-cargo fmt --all   # 格式化 Rust 代码
-cargo clippy --workspace -- -D warnings   # Rust 代码检查
-cargo test --workspace                     # Rust 测试
-```
+- 开发时按[影响范围](./docs/ENGINEERING_GUIDELINES.md#112-选择验证范围)选择检查。只查 Rust 格式可用 `cargo fmt --check --all`。
+- 提交 PR 前对照[完整命令及构建前置条件](./CONTRIBUTING.md#pull-request-checks)。共享工作区时，协调 sidecar 构建与打包时间。
+- 发布时另按[发布指南](./docs/RELEASE_GUIDE.md#1-发布前统一检查)核对版本、产物和恢复流程。
 
 </details>
 

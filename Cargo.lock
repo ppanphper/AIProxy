@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-agent-control"
-version = "0.13.0"
+version = "0.15.0"
 dependencies = [
  "schemars 1.2.1",
  "serde",
@@ -41,8 +41,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiproxy-capture"
+version = "0.15.0"
+dependencies = [
+ "aiproxy-capture-store",
+ "aiproxy-db",
+ "aiproxy-mcp",
+ "aiproxy-proxy-core",
+ "aiproxy-tls-manager",
+ "clap",
+ "dunce",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "aiproxy-capture-store"
+version = "0.15.0"
+dependencies = [
+ "aiproxy-db",
+ "aiproxy-proxy-core",
+ "serde_json",
+]
+
+[[package]]
 name = "aiproxy-db"
-version = "0.13.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -56,9 +82,10 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-desktop"
-version = "0.13.0"
+version = "0.15.0"
 dependencies = [
  "aiproxy-agent-control",
+ "aiproxy-capture-store",
  "aiproxy-db",
  "aiproxy-mcp",
  "aiproxy-proxy-core",
@@ -102,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-mcp"
-version = "0.13.0"
+version = "0.15.0"
 dependencies = [
  "aiproxy-agent-control",
  "aiproxy-db",
@@ -127,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-proxy-core"
-version = "0.13.0"
+version = "0.15.0"
 dependencies = [
  "aiproxy-rule-engine",
  "aiproxy-sys-util",
@@ -168,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-rule-engine"
-version = "0.13.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "deno_ast",
@@ -181,11 +208,11 @@ dependencies = [
 
 [[package]]
 name = "aiproxy-sys-util"
-version = "0.13.0"
+version = "0.15.0"
 
 [[package]]
 name = "aiproxy-tls-manager"
-version = "0.13.0"
+version = "0.15.0"
 dependencies = [
  "aiproxy-sys-util",
  "base64 0.22.1",

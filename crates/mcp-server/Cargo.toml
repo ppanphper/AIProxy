@@ -9,7 +9,7 @@ name = "aiproxy-mcp"
 path = "src/bin/aiproxy-mcp.rs"
 
 [dependencies]
-aiproxy-agent-control = { version = "0.13.0", path = "../agent-control" }
+aiproxy-agent-control = { version = "0.15.0", path = "../agent-control" }
 aiproxy-db = { path = "../db" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
@@ -28,5 +28,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
-[dev-dependencies]
 tempfile = "3"
