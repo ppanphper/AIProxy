@@ -4,11 +4,12 @@ import {
   type ScriptDecodeResult,
   type SessionSummary,
 } from "@aiproxy/shared-types";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 
 import { PROXY_STATUS_QUERY_KEY } from "@/features/proxy-status/use-proxy-status";
 import { SCRIPT_RULES_QUERY_KEY } from "@/lib/workspace-query-keys";
-import { decodeSessionBody, findScriptDecoders } from "@/services/commands";
+import { decodeSessionBody, findScriptDecoders, getBootstrapStatus } from "@/services/commands";
 import { getImportedSessionDetail } from "./imported-sessions.store";
 import { type DecodedBodyView, resolveDecodedBodyView } from "./components/decoded-body.helpers";
 import { isWebSocketSession } from "./components/session-inspector.helpers";
@@ -28,8 +29,31 @@ export type ScriptDecodeData = {
 
 /** Active workspace from the proxy-status cache the app shell already polls (no extra poll). */
 function useActiveWorkspaceIdFromCache(): string {
-  const { data } = useQuery<ProxyStatus>({ enabled: false, queryKey: PROXY_STATUS_QUERY_KEY });
-  return data?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID;
+  const queryClient = useQueryClient();
+  const { data } = useQuery<ProxyStatus>({
+    enabled: false,
+    // Disabled, so this observer only reads the cache; TanStack Query still wants a queryFn.
+    queryFn: () => getBootstrapStatus(),
+    queryKey: PROXY_STATUS_QUERY_KEY,
+  });
+  const workspaceId = data?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID;
+  const previousWorkspaceId = useRef(workspaceId);
+
+  useEffect(() => {
+    const left = previousWorkspaceId.current;
+    previousWorkspaceId.current = workspaceId;
+    if (left === workspaceId) return;
+    // The backend switches before this cache does, so calls made under the workspace we left
+    // may have answered for the new one. Drop them; they run again when that workspace returns.
+    for (const kind of ["session-decoders", "session-decode"]) {
+      const queryKey = [...SCRIPT_RULES_QUERY_KEY, left, kind];
+      void queryClient
+        .cancelQueries({ queryKey })
+        .then(() => queryClient.invalidateQueries({ queryKey, refetchType: "none" }));
+    }
+  }, [queryClient, workspaceId]);
+
+  return workspaceId;
 }
 
 /** Which script rule (if any) can decode this session's request / response. */
