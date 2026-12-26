@@ -7,6 +7,7 @@ import {
   alpha,
   Box,
   Button,
+  ButtonBase,
   Chip,
   Collapse,
   IconButton,
@@ -22,7 +23,15 @@ import {
   useTheme,
 } from "@mui/material";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   coerceAppError,
   type WsConnectionStatusValue,
@@ -33,10 +42,17 @@ import {
 
 import { useI18n } from "@/i18n";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
-import { reindentJsonText } from "@/lib/json-text";
+import { copyText } from "@/lib/clipboard";
 import { getWsConnectionStatus, injectWsMessage, listWsMessages } from "@/services/commands/ws";
 import { onWsConnectionStatus, onWsMessage } from "@/services/events";
-import { SearchableCodeBlock } from "./SessionInspectorShared";
+import { logDevWarn } from "@/services/logger/dev-logger";
+import { SearchableCodeBlock, useVirtualWindow } from "./SessionInspectorShared";
+import {
+  buildHexDumpView,
+  formatHexDumpAsync,
+  formatJsonPayload,
+  WS_HEX_DISPLAY_LINE_BUDGET,
+} from "./session-ws-payload.helpers";
 
 type DirectionFilter = "all" | "clientToServer" | "serverToClient";
 type OpcodeFilter = "all" | "text" | "binary" | "control";
@@ -45,15 +61,13 @@ type ComposeOpcode = "text" | "ping" | "pong";
 
 const CONTROL_OPCODES = new Set<WsOpcode>(["close", "ping", "pong"]);
 const MAX_WS_MESSAGES_IN_MEMORY = 10_000;
+const WS_WINDOW_PAYLOAD_BUDGET = 64 * 1024 * 1024;
 const MESSAGE_ROW_HEIGHT = 42;
 const MESSAGE_ROW_OVERSCAN = 8;
 
-function trimWsMessages(messages: WsMessage[]): WsMessage[] {
-  if (messages.length <= MAX_WS_MESSAGES_IN_MEMORY) {
-    return messages;
-  }
-
-  return messages.slice(messages.length - MAX_WS_MESSAGES_IN_MEMORY);
+function frameCost(message: WsMessage): number {
+  // Include encoded text (e.g. binary previews) without allocating a copy.
+  return Math.max(message.payloadSize, (message.payloadText?.length ?? 0) * 2);
 }
 
 /**
@@ -95,7 +109,7 @@ function mergeSnapshotWithBuffer(
   snapshot: WsMessage[],
   buffered: Map<string, WsMessage>,
 ): WsMessage[] {
-  if (buffered.size === 0) return trimWsMessages(snapshot);
+  if (buffered.size === 0) return snapshot;
 
   const mergedById = new Map<string, WsMessage>();
   for (const msg of snapshot) {
@@ -109,7 +123,7 @@ function mergeSnapshotWithBuffer(
   const merged = [...mergedById.values()].sort((a, b) =>
     a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
   );
-  return trimWsMessages(merged);
+  return merged;
 }
 
 function formatBytes(bytes: number): string {
@@ -145,33 +159,11 @@ function isJsonString(text: string | undefined): boolean {
   }
 }
 
-function toHexString(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  const lines: string[] = [];
-  for (let i = 0; i < bytes.length; i += 16) {
-    const chunk = Array.from(bytes.slice(i, i + 16));
-    const hex = chunk.map((b) => b.toString(16).padStart(2, "0")).join(" ");
-    const ascii = chunk.map((b) => (b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : ".")).join("");
-    const offset = i.toString(16).padStart(8, "0");
-    lines.push(`${offset}  ${hex.padEnd(48, " ")}  |${ascii}|`);
-  }
-  return lines.join("\n");
-}
-
-function formatJson(text: string): string {
-  try {
-    JSON.parse(text);
-  } catch {
-    return text;
-  }
-  // Re-indent the source: a parse/stringify round-trip would round 64-bit IDs.
-  return reindentJsonText(text, 2);
-}
-
 export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string }) {
   const { t } = useI18n();
   const theme = useTheme();
   const [messages, setMessages] = useState<WsMessage[]>([]);
+  const [windowTrimmed, setWindowTrimmed] = useState(false);
   const [directionFilter, setDirectionFilter] = useState<DirectionFilter>("all");
   const [opcodeFilter, setOpcodeFilter] = useState<OpcodeFilter>("all");
   const [search, setSearch] = useState("");
@@ -182,7 +174,10 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Connection status
-  const [connectionStatus, setConnectionStatus] = useState<WsConnectionStatusValue>("closed");
+  const [connection, setConnection] = useState<{
+    sessionId: string;
+    status: WsConnectionStatusValue;
+  } | null>(null);
 
   // Compose panel state
   const [composeOpen, setComposeOpen] = useState(false);
@@ -202,89 +197,120 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
   useEffect(() => {
     let cancelled = false;
     let snapshotLoaded = false;
-    const preSnapshotFrames = new Map<string, WsMessage>();
-    let pendingLiveFrames: WsMessage[] = [];
+    // One bounded window covers the pending snapshot, paused animation frames
+    // and visible history. Never accumulate a second unbounded payload queue.
+    const frames = new Map<string, WsMessage>();
+    let oldestFrames = frames.values();
+    let bytes = 0;
+    let trimmed = false;
     let cancelFlush: (() => void) | null = null;
+    let unlisten: (() => void) | undefined;
 
     setMessages([]);
+    setWindowTrimmed(false);
     setSelectedId(null);
     setComposeOpen(false);
     setLoadError(null);
 
+    const retain = (msg: WsMessage) => {
+      if (frames.has(msg.id)) return false;
+      const cost = frameCost(msg);
+      if (cost > WS_WINDOW_PAYLOAD_BUDGET) {
+        trimmed = true;
+        return true;
+      }
+      while (frames.size >= MAX_WS_MESSAGES_IN_MEMORY || bytes + cost > WS_WINDOW_PAYLOAD_BUDGET) {
+        const oldest = oldestFrames.next().value;
+        if (!oldest) break;
+        frames.delete(oldest.id);
+        bytes -= frameCost(oldest);
+        trimmed = true;
+      }
+      frames.set(msg.id, msg);
+      bytes += cost;
+      return true;
+    };
+
     const flushLiveFrames = () => {
       cancelFlush = null;
       if (cancelled || !snapshotLoaded) return;
-      const batch = pendingLiveFrames;
-      if (batch.length === 0) return;
-      pendingLiveFrames = [];
-      setMessages((prev) => trimWsMessages([...prev, ...batch]));
+      setMessages([...frames.values()]);
+      setWindowTrimmed(trimmed);
     };
 
-    const queueLiveFrame = (msg: WsMessage) => {
-      if (!snapshotLoaded) {
-        // Snapshot still in flight — buffer for the merge instead of racing it.
-        preSnapshotFrames.set(msg.id, msg);
-        return;
-      }
-      pendingLiveFrames.push(msg);
-      if (!cancelFlush) {
+    void onWsMessage((msg) => {
+      if (cancelled || msg.sessionId !== sessionId) return;
+      if (retain(msg) && snapshotLoaded && !cancelFlush) {
         cancelFlush = scheduleLiveFlush(flushLiveFrames);
       }
-    };
-
-    const unlistenPromise = onWsMessage((msg) => {
-      if (cancelled || msg.sessionId !== sessionId) return;
-      queueLiveFrame(msg);
-    });
-
-    listWsMessages(sessionId)
-      .then((loaded) => {
+    })
+      .then(async (stop) => {
+        if (cancelled) return stop();
+        unlisten = stop;
+        const loaded = await listWsMessages(sessionId);
         if (cancelled) return;
+        const merged = mergeSnapshotWithBuffer(loaded, frames);
+        frames.clear();
+        oldestFrames = frames.values();
+        bytes = 0;
+        for (const frame of merged) retain(frame);
         snapshotLoaded = true;
-        setMessages(mergeSnapshotWithBuffer(loaded, preSnapshotFrames));
-        preSnapshotFrames.clear();
-        // Frames may have queued while the snapshot was resolving.
         flushLiveFrames();
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        snapshotLoaded = true;
-        // The snapshot failed, but frames buffered before the failure are real
-        // traffic — keep them visible alongside the error.
-        const buffered = [...preSnapshotFrames.values()].sort((a, b) =>
-          a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
-        );
-        preSnapshotFrames.clear();
-        setMessages(trimWsMessages(buffered));
+        unlisten?.();
+        unlisten = undefined;
+        frames.clear();
         setLoadError(coerceAppError(error).message.trim() || t("websocket.loadFailed"));
       });
 
     return () => {
       cancelled = true;
       cancelFlush?.();
-      void unlistenPromise.then((fn) => fn());
+      unlisten?.();
     };
   }, [sessionId, reloadNonce, t]);
 
-  // Connection status
+  // Install the listener before reading the snapshot. A late snapshot
+  // must not re-enable injection after a live close event.
   useEffect(() => {
     let cancelled = false;
-    getWsConnectionStatus(sessionId).then((status) => {
-      if (!cancelled) setConnectionStatus(status);
-    });
-    const unlistenPromise = onWsConnectionStatus((evt) => {
-      if (cancelled) return;
-      if (evt.sessionId === sessionId) {
-        setConnectionStatus(evt.status);
-      }
-    });
+    let receivedLiveStatus = false;
+    let unlisten: (() => void) | undefined;
+    setConnection(null);
+    void onWsConnectionStatus((evt) => {
+      if (cancelled || evt.sessionId !== sessionId) return;
+      receivedLiveStatus = true;
+      setConnection(evt);
+    })
+      .then(async (stop) => {
+        if (cancelled) return stop();
+        unlisten = stop;
+        if (receivedLiveStatus) return;
+        const status = await getWsConnectionStatus(sessionId);
+        if (!cancelled && !receivedLiveStatus) setConnection({ sessionId, status });
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        logDevWarn("ui.sessions", "ws_connection_status_unavailable", {
+          sessionId,
+          code: coerceAppError(error).code,
+        });
+      });
     return () => {
       cancelled = true;
-      void unlistenPromise.then((fn) => fn());
+      unlisten?.();
     };
-  }, [sessionId]);
+  }, [sessionId, reloadNonce]);
 
+  const connectionStatus = connection?.sessionId === sessionId ? connection.status : undefined;
   const isActive = connectionStatus === "active";
+  const statusLabel = !connectionStatus
+    ? t("websocket.connectionUnknown")
+    : isActive
+      ? t("websocket.connectionActive")
+      : t("websocket.connectionClosed");
 
   const filtered = useMemo(() => {
     return messages.filter((msg) => {
@@ -303,7 +329,19 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     });
   }, [messages, directionFilter, opcodeFilter, debouncedSearch]);
 
-  const selected = useMemo(() => messages.find((m) => m.id === selectedId), [messages, selectedId]);
+  // The inspector must resolve selection from the filtered list: a direction,
+  // opcode, or search change can hide the selected row while `messages` still
+  // contains it. Deriving from `filtered` means the detail pane can never show
+  // a message that is not visible in the list.
+  const selected = useMemo(() => filtered.find((m) => m.id === selectedId), [filtered, selectedId]);
+
+  // Once a filter hides the selected row, clear the stale selection so
+  // restoring the filter does not silently re-open it.
+  useEffect(() => {
+    if (selectedId !== null && !filtered.some((message) => message.id === selectedId)) {
+      setSelectedId(null);
+    }
+  }, [filtered, selectedId]);
 
   const listVirtualizer = useVirtualizer({
     count: filtered.length,
@@ -311,6 +349,16 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     estimateSize: () => MESSAGE_ROW_HEIGHT,
     overscan: MESSAGE_ROW_OVERSCAN,
   });
+  const virtualItems = listVirtualizer.getVirtualItems();
+  // Roving tabindex needs a mounted owner. When the selected row scrolls out
+  // of the virtual window it is unmounted, so every rendered option would have
+  // tabIndex=-1 and Tab could never re-enter the listbox. Hand the single tab
+  // stop to the first mounted option in that case; arrow/Home/End selection
+  // still moves through the full filtered list via `handleMoveSelection`.
+  const hasMountedSelection =
+    selectedId !== null &&
+    virtualItems.some((virtualItem) => filtered[virtualItem.index]?.id === selectedId);
+  const fallbackTabStopIndex = hasMountedSelection ? undefined : virtualItems[0]?.index;
 
   const handleDirectionChange = useCallback((_: unknown, val: string) => {
     setDirectionFilter(val as DirectionFilter);
@@ -320,12 +368,47 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     setOpcodeFilter(val as OpcodeFilter);
   }, []);
 
+  const handleClearFilters = useCallback(() => {
+    setDirectionFilter("all");
+    setOpcodeFilter("all");
+    setSearch("");
+    setSelectedId(null);
+  }, []);
+
+  const handleMoveSelection = useCallback(
+    (index: number) => {
+      const next = filtered[index];
+      if (!next) return;
+      setSelectedId(next.id);
+      listVirtualizer.scrollToIndex(index);
+      const row = listContainerRef.current?.querySelector<HTMLElement>(
+        `[data-ws-message-index="${index}"]`,
+      );
+      if (row) {
+        row.focus();
+        return;
+      }
+      // Focus after the virtualizer has had a chance to render the target row.
+      requestAnimationFrame(() => {
+        listContainerRef.current
+          ?.querySelector<HTMLElement>(`[data-ws-message-index="${index}"]`)
+          ?.focus();
+      });
+    },
+    [filtered, listVirtualizer],
+  );
+
   const handleCopy = useCallback(
     async (text: string) => {
       if (!text) return;
-      await navigator.clipboard?.writeText(text);
-      setSnackbarMsg(t("contextMenu.copiedToClipboard"));
-      setSnackbarOpen(true);
+      await copyText(text, {
+        successMessage: t("contextMenu.copiedToClipboard"),
+        failureMessage: t("contextMenu.copyFailed"),
+        notify: (message) => {
+          setSnackbarMsg(message);
+          setSnackbarOpen(true);
+        },
+      });
     },
     [t],
   );
@@ -348,7 +431,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
   }, []);
 
   const handleInject = useCallback(async () => {
-    if (!composePayload.trim()) return;
+    if (!isActive || injecting || !composePayload.trim()) return;
     setInjecting(true);
     try {
       await injectWsMessage({
@@ -366,7 +449,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     } finally {
       setInjecting(false);
     }
-  }, [sessionId, composeDirection, composeOpcode, composePayload, t]);
+  }, [sessionId, composeDirection, composeOpcode, composePayload, isActive, injecting, t]);
 
   // P0-4: snapshot load failure is recoverable — show the error with a retry
   // affordance instead of the "no messages" empty state.
@@ -395,7 +478,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
     );
   }
 
-  if (messages.length === 0) {
+  if (messages.length === 0 && !windowTrimmed) {
     return (
       <Stack
         sx={{
@@ -428,6 +511,11 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
 
   return (
     <Stack sx={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
+      {windowTrimmed && (
+        <Typography variant="caption" sx={{ px: 1, color: "text.secondary" }}>
+          {t("websocket.windowTrimmed")}
+        </Typography>
+      )}
       {/* Filter bar */}
       <Stack direction="row" spacing={1} sx={{ px: 1, py: 0.5, alignItems: "center" }}>
         <Tabs onChange={handleDirectionChange} sx={{ minHeight: 28 }} value={directionFilter}>
@@ -458,12 +546,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
         />
         <Box sx={{ flex: 1 }} />
         {/* Connection status */}
-        <Tooltip
-          arrow
-          title={t("websocket.connectionStatusTooltip", {
-            status: isActive ? t("websocket.connectionActive") : t("websocket.connectionClosed"),
-          })}
-        >
+        <Tooltip arrow title={t("websocket.connectionStatusTooltip", { status: statusLabel })}>
           <Stack
             direction="row"
             spacing={0.5}
@@ -481,72 +564,119 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
                 color: "text.secondary",
               }}
             >
-              {isActive ? t("websocket.connectionActive") : t("websocket.connectionClosed")}
+              {statusLabel}
             </Typography>
           </Stack>
         </Tooltip>
         {/* Compose button */}
         <Tooltip arrow title={t("websocket.composeButton")}>
           <span>
-            <IconButton size="small" onClick={handleCompose} disabled={!isActive} sx={{ p: 0.5 }}>
+            <IconButton
+              aria-label={t("websocket.composeButton")}
+              size="small"
+              onClick={handleCompose}
+              disabled={!isActive}
+              sx={{ p: 0.5 }}
+            >
               <SendRoundedIcon fontSize="small" />
             </IconButton>
           </span>
         </Tooltip>
       </Stack>
       {/* Message list + detail */}
-      <Box sx={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden" }}>
-        <Box
-          ref={listContainerRef}
-          sx={{ flex: 1, borderRight: 1, borderColor: "divider", overflow: "auto" }}
+      {filtered.length === 0 ? (
+        <Stack
+          role="status"
+          sx={{
+            alignItems: "center",
+            flex: 1,
+            gap: 1,
+            justifyContent: "center",
+            px: 2,
+            py: 4,
+            textAlign: "center",
+          }}
         >
-          <Box sx={{ height: listVirtualizer.getTotalSize(), position: "relative" }}>
-            {listVirtualizer.getVirtualItems().map((virtualItem) => {
-              const msg = filtered[virtualItem.index];
-              if (!msg) return null;
+          <Typography variant="body1" sx={{ color: "text.secondary" }}>
+            {t("websocket.filteredEmptyTitle")}
+          </Typography>
+          <Typography variant="body2" sx={{ color: "text.secondary" }}>
+            {t("websocket.filteredEmptyDescription")}
+          </Typography>
+          <Button size="small" variant="outlined" onClick={handleClearFilters}>
+            {t("websocket.clearFilters")}
+          </Button>
+        </Stack>
+      ) : (
+        <Box sx={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden" }}>
+          <Box
+            ref={listContainerRef}
+            role="listbox"
+            aria-label={t("websocket.messagesListLabel")}
+            sx={{ flex: 1, borderRight: 1, borderColor: "divider", overflow: "auto" }}
+          >
+            <Box sx={{ height: listVirtualizer.getTotalSize(), position: "relative" }}>
+              {virtualItems.map((virtualItem) => {
+                const msg = filtered[virtualItem.index];
+                if (!msg) return null;
 
-              return (
-                <Box
-                  key={virtualItem.key}
-                  data-index={virtualItem.index}
-                  style={{
-                    position: "absolute",
-                    top: virtualItem.start,
-                    left: 0,
-                    width: "100%",
-                    height: virtualItem.size,
-                  }}
-                >
-                  <MessageRow
-                    message={msg}
-                    selected={msg.id === selectedId}
-                    isActive={isActive}
-                    onClick={() => setSelectedId(msg.id)}
-                    onReplay={handleEditReplay}
-                  />
-                </Box>
-              );
-            })}
+                return (
+                  <Box
+                    key={virtualItem.key}
+                    data-index={virtualItem.index}
+                    style={{
+                      position: "absolute",
+                      top: virtualItem.start,
+                      left: 0,
+                      width: "100%",
+                      height: virtualItem.size,
+                    }}
+                  >
+                    <MessageRow
+                      count={filtered.length}
+                      index={virtualItem.index}
+                      message={msg}
+                      selected={msg.id === selected?.id}
+                      tabIndex={
+                        msg.id === selected?.id
+                          ? 0
+                          : virtualItem.index === fallbackTabStopIndex
+                            ? 0
+                            : -1
+                      }
+                      isActive={isActive}
+                      onMoveSelection={handleMoveSelection}
+                      onSelect={() => setSelectedId(msg.id)}
+                      onReplay={handleEditReplay}
+                    />
+                  </Box>
+                );
+              })}
+            </Box>
+          </Box>
+
+          <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
+            {selected ? (
+              // Key by frame id: local format state is initialised from the
+              // frame's opcode/JSON-ness, so remounting avoids one stale-format
+              // render (which would format the new payload in the previous
+              // frame's format before the reset effect ran).
+              <MessageDetail key={selected.id} message={selected} onCopy={handleCopy} />
+            ) : (
+              <Typography
+                variant="body2"
+                sx={{
+                  color: "text.secondary",
+                  pt: 2,
+                  textAlign: "center",
+                }}
+              >
+                {t("websocket.selectMessage")}
+              </Typography>
+            )}
           </Box>
         </Box>
-
-        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto", p: 1.5 }}>
-          {selected ? (
-            <MessageDetail message={selected} onCopy={handleCopy} />
-          ) : (
-            <Typography
-              variant="body2"
-              sx={{
-                color: "text.secondary",
-                pt: 2,
-                textAlign: "center",
-              }}
-            >
-              {t("websocket.selectMessage")}
-            </Typography>
-          )}
-        </Box>
-      </Box>
+      )}
       {/* Compose panel */}
       <Collapse in={composeOpen}>
         <Stack
@@ -652,7 +782,7 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
             <Button
               size="small"
               variant="contained"
-              disabled={!composePayload.trim() || injecting}
+              disabled={!isActive || !composePayload.trim() || injecting}
               onClick={handleInject}
               startIcon={<SendRoundedIcon fontSize="small" />}
               sx={{ textTransform: "none" }}
@@ -673,16 +803,24 @@ export function SessionInspectorMessagesPane({ sessionId }: { sessionId: string 
 }
 
 function MessageRowImpl({
+  count,
+  index,
   message,
   selected,
+  tabIndex,
   isActive,
-  onClick,
+  onMoveSelection,
+  onSelect,
   onReplay,
 }: {
+  count: number;
+  index: number;
   message: WsMessage;
   selected: boolean;
+  tabIndex: number;
   isActive: boolean;
-  onClick: () => void;
+  onMoveSelection: (index: number) => void;
+  onSelect: () => void;
   onReplay: (msg: WsMessage) => void;
 }) {
   const { t } = useI18n();
@@ -696,19 +834,62 @@ function MessageRowImpl({
 
   const canReplay = isActive && !!message.payloadText;
 
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      // The replay button owns its own keyboard activation.
+      if (event.target !== event.currentTarget) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        onSelect();
+        return;
+      }
+      if (
+        event.key !== "ArrowDown" &&
+        event.key !== "ArrowUp" &&
+        event.key !== "Home" &&
+        event.key !== "End"
+      ) {
+        return;
+      }
+      event.preventDefault();
+      const nextIndex =
+        event.key === "ArrowDown"
+          ? Math.min(index + 1, count - 1)
+          : event.key === "ArrowUp"
+            ? Math.max(index - 1, 0)
+            : event.key === "Home"
+              ? 0
+              : count - 1;
+      if (nextIndex !== index) {
+        onMoveSelection(nextIndex);
+      }
+    },
+    [count, index, onMoveSelection, onSelect],
+  );
+
   return (
-    <Stack
-      direction="row"
-      spacing={1}
-      onClick={onClick}
+    <ButtonBase
+      component="div"
+      role="option"
+      aria-selected={selected}
+      data-ws-message-index={index}
+      tabIndex={tabIndex}
+      onClick={onSelect}
+      onKeyDown={handleKeyDown}
       sx={{
         alignItems: "center",
+        borderRadius: 1,
+        boxSizing: "border-box",
         cursor: "pointer",
+        display: "flex",
+        gap: 1,
+        justifyContent: "flex-start",
         px: 1.5,
         py: 0.75,
         mx: 0.5,
         my: 0.25,
-        borderRadius: 1,
+        textAlign: "left",
+        width: "calc(100% - 8px)",
 
         bgcolor: selected
           ? "action.selected"
@@ -725,6 +906,11 @@ function MessageRowImpl({
             : isSent
               ? alpha(theme.palette.primary.main, 0.1)
               : "action.hover",
+        },
+        "&:focus-visible": {
+          outline: "2px solid",
+          outlineColor: "primary.main",
+          outlineOffset: -2,
         },
       }}
     >
@@ -779,18 +965,20 @@ function MessageRowImpl({
       {canReplay && (
         <Tooltip arrow title={t("websocket.replayTooltip")}>
           <IconButton
+            aria-label={t("websocket.replayButton")}
             size="small"
             onClick={(e) => {
               e.stopPropagation();
               onReplay(message);
             }}
+            onKeyDown={(event) => event.stopPropagation()}
             sx={{ p: 0.25 }}
           >
             <PlayArrowRoundedIcon sx={{ fontSize: 16 }} />
           </IconButton>
         </Tooltip>
       )}
-    </Stack>
+    </ButtonBase>
   );
 }
 
@@ -805,7 +993,7 @@ function MessageDetail({
 }) {
   const { t } = useI18n();
   const isSent = message.direction === "clientToServer";
-  const canJson = isJsonString(message.payloadText);
+  const canJson = useMemo(() => isJsonString(message.payloadText), [message.payloadText]);
   const defaultFormat: PayloadFormat =
     message.opcode === "binary" ? "hex" : canJson ? "json" : "text";
   const [format, setFormat] = useState<PayloadFormat>(defaultFormat);
@@ -815,21 +1003,40 @@ function MessageDetail({
     setFormat(message.opcode === "binary" ? "hex" : canJson ? "json" : "text");
   }, [message.id, message.opcode, canJson]);
 
-  const formattedPayload = useMemo(() => {
-    if (format === "json" && message.payloadText) {
-      return formatJson(message.payloadText);
-    }
-    if (format === "hex" && message.payloadText) {
-      return toHexString(message.payloadText);
-    }
-    return message.payloadText ?? "";
-  }, [format, message.payloadText]);
+  const payloadText = message.payloadText ?? "";
 
-  const copyTarget = useMemo(() => {
-    if (format === "json" && message.payloadText) return formatJson(message.payloadText);
-    if (format === "hex" && message.payloadText) return toHexString(message.payloadText);
-    return message.payloadText ?? "";
-  }, [format, message.payloadText]);
+  // P1-6: JSON/text formatting is memoised once per (format, payload) and Copy
+  // reuses it. Hex is never formatted here: HexCodeBlock formats only the
+  // bounded 512 KiB display prefix, and the complete hex dump is generated on
+  // demand inside the Copy click handler (never stored in display state).
+  const formattedTextPayload = useMemo(() => {
+    if (format === "json" && payloadText) {
+      return formatJsonPayload(payloadText);
+    }
+    if (format === "hex") {
+      return "";
+    }
+    return payloadText;
+  }, [format, payloadText]);
+
+  const [copyingPayload, setCopyingPayload] = useState(false);
+
+  // P1-6 follow-up: the complete hex dump for a large frame is formatted in
+  // chunks with event-loop yields (see formatHexDumpAsync); the button stays
+  // disabled while the copy is in flight so re-clicks cannot stack more
+  // formatting work on the main thread.
+  const handleCopyPayload = useCallback(async () => {
+    if (!payloadText || copyingPayload) {
+      return;
+    }
+    setCopyingPayload(true);
+    try {
+      const value = format === "hex" ? await formatHexDumpAsync(payloadText) : formattedTextPayload;
+      onCopy(value);
+    } finally {
+      setCopyingPayload(false);
+    }
+  }, [copyingPayload, format, formattedTextPayload, onCopy, payloadText]);
 
   const isBinaryWithoutText = message.opcode === "binary" && !message.payloadText;
 
@@ -1030,8 +1237,8 @@ function MessageDetail({
           <span>
             <IconButton
               aria-label={t("websocket.copyPayload")}
-              disabled={!copyTarget}
-              onClick={() => onCopy(copyTarget)}
+              disabled={!payloadText || copyingPayload}
+              onClick={handleCopyPayload}
               size="small"
               sx={{ p: 0.75 }}
             >
@@ -1062,51 +1269,167 @@ function MessageDetail({
             {t("websocket.binaryHexUnavailable", { size: formatBytes(message.payloadSize) })}
           </Typography>
         ) : format === "json" && canJson ? (
-          <SearchableCodeBlock code={formattedPayload} language="json" searchQuery="" />
+          <SearchableCodeBlock code={formattedTextPayload} language="json" searchQuery="" />
         ) : format === "hex" ? (
-          <HexCodeBlock hex={formattedPayload} />
+          <HexCodeBlock
+            text={payloadText}
+            totalByteLengthHint={message.opcode === "text" ? message.payloadSize : undefined}
+          />
         ) : (
-          <SearchableCodeBlock code={formattedPayload} language="plain" searchQuery="" />
+          <SearchableCodeBlock code={formattedTextPayload} language="plain" searchQuery="" />
         )}
       </Box>
     </Stack>
   );
 }
 
-function HexCodeBlock({ hex }: { hex: string }) {
+const HEX_LINE_HEIGHT = 20;
+const HEX_VIRTUALIZE_LINE_THRESHOLD = 320;
+const HEX_VIEWPORT_HEIGHT = 420;
+
+/**
+ * P1-6: Hex view for WebSocket frames.
+ *
+ * The former implementation split the complete hex dump into lines and mapped
+ * every one of them to several spans — a 1 MiB frame produced ~65k rows and
+ * ~260k DOM nodes. The view now builds only the documented display prefix
+ * (`WS_HEX_DISPLAY_LINE_BUDGET` = 512 KiB / 32,768 lines) without constructing
+ * the full-frame hex string, and only mounts the lines inside the viewport
+ * window. Larger frames show an explicit notice; the Copy button (owned by
+ * `MessageDetail`) generates the complete hex dump on demand.
+ */
+export function HexCodeBlock({
+  text,
+  maxDisplayLines = WS_HEX_DISPLAY_LINE_BUDGET,
+  totalByteLengthHint,
+}: {
+  text: string;
+  /** Test seam: defaults to the production 32,768-line display budget. */
+  maxDisplayLines?: number;
+  /**
+   * Frame metadata byte length (for text frames `message.payloadSize`). When
+   * it exceeds the display budget, the view formats only the prefix and
+   * derives the total line count without scanning the full payload text.
+   */
+  totalByteLengthHint?: number | undefined;
+}) {
+  const { t } = useI18n();
   const theme = useTheme();
-  return (
+  const view = useMemo(
+    () => buildHexDumpView(text, maxDisplayLines, totalByteLengthHint),
+    [text, maxDisplayLines, totalByteLengthHint],
+  );
+  const virtualize = view.displayedLineCount > HEX_VIRTUALIZE_LINE_THRESHOLD;
+  const { containerRef, endIndex, offsetTop, startIndex, totalHeight } = useVirtualWindow(
+    view.displayedLineCount,
+    HEX_LINE_HEIGHT,
+  );
+
+  // Selecting another frame (or narrowing the budget) keeps the same component
+  // instance: reset the scroll offset so a stale window cannot point past the
+  // end of the new dump and render an empty viewport.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    container.scrollTop = 0;
+    container.dispatchEvent(new Event("scroll"));
+  }, [containerRef, text, maxDisplayLines, totalByteLengthHint]);
+
+  const visibleRows = virtualize
+    ? view.lines
+        .slice(startIndex, endIndex)
+        .map((line, offset) => ({ index: startIndex + offset, line }))
+    : view.lines.map((line, index) => ({ index, line }));
+
+  const renderRow = ({ index, line }: { index: number; line: string }) => (
     <Box
-      component="pre"
+      component="div"
+      data-hex-line-index={index}
+      key={index}
       sx={{
-        bgcolor: "background.paper",
-        color: "text.primary",
-        fontFamily:
-          "'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono', Consolas, 'Courier New', monospace",
-        fontSize: 12.5,
-        lineHeight: 1.6,
-        m: 0,
-        minHeight: 0,
-        overflow: "auto",
-        px: 1,
-        py: 0.75,
+        display: "block",
+        height: HEX_LINE_HEIGHT,
+        lineHeight: `${HEX_LINE_HEIGHT}px`,
         whiteSpace: "pre",
-        wordBreak: "keep-all",
       }}
     >
-      {hex.split("\n").map((line, i) => (
-        <Box key={i} component="span" sx={{ display: "block" }}>
-          <Box component="span" sx={{ color: theme.palette.text.secondary, userSelect: "none" }}>
-            {line.slice(0, 10)}
-          </Box>
-          <Box component="span" sx={{ color: "text.primary" }}>
-            {line.slice(10, 58)}
-          </Box>
-          <Box component="span" sx={{ color: theme.palette.text.secondary, userSelect: "none" }}>
-            {line.slice(58)}
-          </Box>
-        </Box>
-      ))}
+      <Box component="span" sx={{ color: theme.palette.text.secondary, userSelect: "none" }}>
+        {line.slice(0, 10)}
+      </Box>
+      <Box component="span" sx={{ color: "text.primary" }}>
+        {line.slice(10, 58)}
+      </Box>
+      <Box component="span" sx={{ color: theme.palette.text.secondary, userSelect: "none" }}>
+        {line.slice(58)}
+      </Box>
     </Box>
+  );
+
+  const monospaceSx = {
+    bgcolor: "background.paper",
+    color: "text.primary",
+    fontFamily:
+      "'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono', Consolas, 'Courier New', monospace",
+    fontSize: 12.5,
+    lineHeight: 1.6,
+    m: 0,
+    minHeight: 0,
+    overflow: "auto",
+    px: 1,
+    py: 0.75,
+    whiteSpace: "pre",
+    wordBreak: "keep-all",
+  } as const;
+
+  return (
+    <Stack spacing={1}>
+      {view.truncated ? (
+        <Alert severity="info" variant="outlined" icon={false} sx={{ py: 0.5 }}>
+          {t("websocket.hexViewLimited", {
+            size: formatBytes(view.displayedByteCount),
+            shownLines: view.displayedLineCount,
+            totalLines: view.totalLineCount,
+          })}
+        </Alert>
+      ) : null}
+      {/* The scroll container stays mounted across the plain/virtual switch so
+          the shared virtual-window listeners keep observing the same node. */}
+      <Box
+        ref={containerRef}
+        data-testid="ws-hex-viewport"
+        sx={
+          virtualize
+            ? {
+                ...monospaceSx,
+                height: HEX_VIEWPORT_HEIGHT,
+                maxHeight: "60vh",
+                overflow: "auto",
+                borderRadius: 1,
+              }
+            : monospaceSx
+        }
+      >
+        {virtualize ? (
+          <Box
+            component="pre"
+            sx={{
+              m: 0,
+              minWidth: "100%",
+              position: "relative",
+              width: "max-content",
+              height: totalHeight,
+            }}
+          >
+            <Box sx={{ left: 0, position: "absolute", right: 0, top: offsetTop }}>
+              {visibleRows.map(renderRow)}
+            </Box>
+          </Box>
+        ) : (
+          <Box component="pre" sx={{ m: 0 }}>
+            {visibleRows.map(renderRow)}
+          </Box>
+        )}
+      </Box>
+    </Stack>
   );
 }

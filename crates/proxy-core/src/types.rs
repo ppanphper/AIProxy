@@ -68,12 +68,12 @@ pub fn get_local_ip_addresses() -> Vec<String> {
     // Use a UDP socket trick to find the preferred outbound local IP.
     if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
         // connect() doesn't actually send data, it just selects the route
-        if socket.connect(UDP_ROUTE_PROBE_ADDRESS).is_ok() {
-            if let Ok(local_addr) = socket.local_addr() {
-                let ip = local_addr.ip().to_string();
-                if ip != "0.0.0.0" && !ips.iter().any(|candidate| candidate == &ip) {
-                    ips.push(ip);
-                }
+        if socket.connect(UDP_ROUTE_PROBE_ADDRESS).is_ok()
+            && let Ok(local_addr) = socket.local_addr()
+        {
+            let ip = local_addr.ip().to_string();
+            if ip != "0.0.0.0" && !ips.iter().any(|candidate| candidate == &ip) {
+                ips.push(ip);
             }
         }
     }
@@ -270,6 +270,12 @@ impl SessionFailure {
                 "upstream_timeout",
                 format!("The upstream did not respond within {timeout_secs}s."),
             ),
+            crate::ProxyError::RequestBodyTimeout { timeout_secs } => Self::client(
+                "request_body_timeout",
+                format!(
+                    "The client did not finish sending the request body within {timeout_secs}s."
+                ),
+            ),
             crate::ProxyError::TlsError(message) => Self::upstream("upstream_tls", message),
             crate::ProxyError::RuleError(message) => Self::proxy("rewrite_failed", message),
             crate::ProxyError::BreakpointCancelled
@@ -312,6 +318,52 @@ enum ProxyBodyStorage {
     FilePath(String),
 }
 
+/// Capture-level availability of one request or response body direction.
+///
+/// This is independent of the outer HTTP `Content-Encoding` provenance carried
+/// by [`ProxyBodyReference::body_layer_source`]: a body can be `present` while
+/// its encoding layer is `unknown` or `undecoded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyCaptureState {
+    /// The capture observed no body bytes for this direction.
+    Empty,
+    /// A body reference (inline, base64 or spilled file) is attached.
+    Present,
+    /// A body existed, but the captured terminal detail no longer carries its
+    /// reference (for example capture-budget degradation cleared it, or a
+    /// cancelled request's terminal skipped copying a known body).
+    Dropped,
+}
+
+impl BodyCaptureState {
+    /// Stable lowercase string used by the database state columns and JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Present => "present",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    /// Parse the lowercase database/JSON representation. Unknown or empty
+    /// values return `None` so legacy/corrupt inputs are never guessed at.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "empty" => Some(Self::Empty),
+            "present" => Some(Self::Present),
+            "dropped" => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BodyCaptureState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyBodyReference {
     storage: ProxyBodyStorage,
@@ -320,6 +372,10 @@ pub struct ProxyBodyReference {
     pub size_bytes: usize,
     pub truncated: bool,
     render_as_text: bool,
+    /// Provenance of any outer HTTP `Content-Encoding` removal performed while
+    /// building this reference. `None` means "not recorded" (legacy rows and
+    /// manually built references), which readers must treat as `unknown`.
+    pub body_layer_source: Option<BodyLayerSource>,
 }
 
 impl ProxyBodyReference {
@@ -329,6 +385,7 @@ impl ProxyBodyReference {
         size_bytes: usize,
         truncated: bool,
         render_as_text: bool,
+        body_layer_source: Option<BodyLayerSource>,
     ) -> Self {
         Self {
             storage: ProxyBodyStorage::InMemory(Arc::<[u8]>::from(bytes)),
@@ -337,6 +394,7 @@ impl ProxyBodyReference {
             size_bytes,
             truncated,
             render_as_text,
+            body_layer_source,
         }
     }
 
@@ -347,6 +405,7 @@ impl ProxyBodyReference {
         size_bytes: usize,
         truncated: bool,
         render_as_text: bool,
+        body_layer_source: Option<BodyLayerSource>,
     ) -> Self {
         Self {
             storage: ProxyBodyStorage::FilePath(file_path),
@@ -355,9 +414,11 @@ impl ProxyBodyReference {
             size_bytes,
             truncated,
             render_as_text,
+            body_layer_source,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_serialized_fields(
         inline_text: Option<String>,
         base64_text: Option<String>,
@@ -366,6 +427,7 @@ impl ProxyBodyReference {
         size_bytes: usize,
         truncated: bool,
         file_path: Option<String>,
+        body_layer_source: Option<BodyLayerSource>,
     ) -> Option<Self> {
         if let Some(path) = file_path {
             return Some(Self::from_file_path(
@@ -375,6 +437,7 @@ impl ProxyBodyReference {
                 size_bytes,
                 truncated,
                 encoding.is_some(),
+                body_layer_source,
             ));
         }
 
@@ -390,6 +453,7 @@ impl ProxyBodyReference {
             size_bytes,
             truncated,
             encoding.is_some(),
+            body_layer_source,
         ))
     }
 
@@ -487,11 +551,15 @@ impl Serialize for ProxyBodyReference {
             + usize::from(self.mime_type.is_some())
             + usize::from(self.truncated)
             + usize::from(inline_text.is_some())
-            + usize::from(base64_text.is_some());
+            + usize::from(base64_text.is_some())
+            + usize::from(self.body_layer_source.is_some());
         let mut state = serializer.serialize_struct("ProxyBodyReference", field_count)?;
 
         if let Some(base64_text) = base64_text {
             state.serialize_field("base64Text", &base64_text)?;
+        }
+        if let Some(body_layer_source) = &self.body_layer_source {
+            state.serialize_field("bodyLayerSource", body_layer_source)?;
         }
         if let Some(encoding) = &self.encoding {
             state.serialize_field("encoding", encoding)?;
@@ -542,8 +610,10 @@ pub struct ProxySessionDetail {
     pub raw_request_head: Option<String>,
     pub raw_response_head: Option<String>,
     pub request_body: Option<ProxyBodyReference>,
+    pub request_body_state: Option<BodyCaptureState>,
     pub request_headers: Vec<ProxyHeaderEntry>,
     pub response_body: Option<ProxyBodyReference>,
+    pub response_body_state: Option<BodyCaptureState>,
     pub response_headers: Vec<ProxyHeaderEntry>,
     pub map_traces: Vec<MapTrace>,
     pub rewrite_traces: Vec<RewriteTrace>,
@@ -602,16 +672,21 @@ impl ProxySessionDetail {
                 .as_ref()
                 .map_or(0, ProxyBodyReference::resident_memory_bytes_estimate)
             + estimate_header_entries_memory(&self.response_headers)
-            + self.map_traces.capacity() * size_of::<MapTrace>()
-            + self.rewrite_traces.capacity() * size_of::<RewriteTrace>()
+            + estimate_map_traces_memory(&self.map_traces)
+            + estimate_rewrite_traces_memory(&self.rewrite_traces)
             + self.server_ip.as_ref().map_or(0, String::capacity)
             + self.summary.resident_memory_bytes_estimate()
             + self
                 .timing
                 .as_ref()
                 .map_or(0, |_| size_of::<ProxyTimingBreakdown>())
-            + self.script_traces.capacity() * size_of::<ScriptTrace>()
-            + self.throttle_traces.capacity() * size_of::<ThrottleTrace>()
+            + estimate_optional_string(&self.timing_source)
+            + self
+                .trailers
+                .as_deref()
+                .map_or(0, estimate_header_entries_memory)
+            + estimate_script_traces_memory(&self.script_traces)
+            + estimate_throttle_traces_memory(&self.throttle_traces)
             + self.failure.as_ref().map_or(0, |failure| {
                 size_of::<SessionFailure>()
                     + failure.origin.capacity()
@@ -724,6 +799,95 @@ fn estimate_header_entries_memory(entries: &[ProxyHeaderEntry]) -> usize {
             .sum::<usize>()
 }
 
+/// Heap bytes of one optional string, counted via `String::capacity`.
+fn estimate_optional_string(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+/// Trace structs carry rule ids, urls, patterns and messages on the heap;
+/// the capture budget must count those bytes, not just the struct shells.
+fn estimate_map_traces_memory(traces: &[MapTrace]) -> usize {
+    std::mem::size_of_val(traces)
+        + traces
+            .iter()
+            .map(|trace| {
+                estimate_optional_string(&trace.failure_reason)
+                    + estimate_optional_string(&trace.local_path)
+                    + estimate_optional_string(&trace.mapped_url)
+                    + trace.mode.capacity()
+                    + trace.original_url.capacity()
+                    + trace.outcome.capacity()
+                    + trace.rule_id.capacity()
+                    + trace.rule_name.capacity()
+                    + trace.source_pattern.capacity()
+                    + trace.target_value.capacity()
+            })
+            .sum::<usize>()
+}
+
+fn estimate_rewrite_traces_memory(traces: &[RewriteTrace]) -> usize {
+    std::mem::size_of_val(traces)
+        + traces
+            .iter()
+            .map(|trace| {
+                std::mem::size_of_val(&trace.entries)
+                    + trace
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            estimate_optional_string(&entry.after)
+                                + estimate_optional_string(&entry.before)
+                                + entry.kind.capacity()
+                                + estimate_optional_string(&entry.key)
+                                + estimate_optional_string(&entry.message)
+                        })
+                        .sum::<usize>()
+                    + trace.outcome.capacity()
+                    + trace.rule_id.capacity()
+                    + trace.rule_name.capacity()
+                    + trace.rewrite_type.capacity()
+                    + trace.stage.capacity()
+            })
+            .sum::<usize>()
+}
+
+fn estimate_script_traces_memory(traces: &[ScriptTrace]) -> usize {
+    std::mem::size_of_val(traces)
+        + traces
+            .iter()
+            .map(|trace| {
+                std::mem::size_of_val(&trace.entries)
+                    + trace
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            estimate_optional_string(&entry.key)
+                                + estimate_optional_string(&entry.message)
+                                + estimate_optional_string(&entry.payload_json)
+                        })
+                        .sum::<usize>()
+                    + trace.rule_id.capacity()
+                    + trace.rule_name.capacity()
+            })
+            .sum::<usize>()
+}
+
+fn estimate_throttle_traces_memory(traces: &[ThrottleTrace]) -> usize {
+    std::mem::size_of_val(traces)
+        + traces
+            .iter()
+            .map(|trace| {
+                estimate_optional_string(&trace.message)
+                    + trace.outcome.capacity()
+                    + trace.profile_id.capacity()
+                    + trace.profile_name.capacity()
+                    + estimate_optional_string(&trace.rule_id)
+                    + estimate_optional_string(&trace.rule_name)
+                    + trace.stage.capacity()
+            })
+            .sum::<usize>()
+}
+
 impl ProxySessionSummary {
     pub fn resident_memory_bytes_estimate(&self) -> usize {
         size_of::<Self>()
@@ -744,6 +908,7 @@ impl ProxySessionSummary {
 }
 
 pub struct ProxyServerHandle {
+    pub(crate) grpc_live: crate::GrpcLiveStore,
     pub(crate) shutdown_sender: Option<oneshot::Sender<()>>,
     pub(crate) join_handle: JoinHandle<()>,
     pub(crate) upstream_pool: Option<Arc<crate::upstream_pool::UpstreamConnectionPool>>,
@@ -756,7 +921,12 @@ impl std::fmt::Debug for ProxyServerHandle {
 }
 
 impl ProxyServerHandle {
+    pub fn live_grpc(&self) -> &crate::GrpcLiveStore {
+        &self.grpc_live
+    }
+
     pub async fn shutdown(mut self) {
+        self.grpc_live.disable();
         if let Some(shutdown_sender) = self.shutdown_sender.take() {
             let _ = shutdown_sender.send(());
         }
@@ -773,8 +943,8 @@ impl ProxyServerHandle {
 pub struct StartedProxyServer {
     pub bound_port: u16,
     pub server_handle: ProxyServerHandle,
-    pub session_receiver: mpsc::Receiver<ProxySessionDetail>,
-    pub ws_message_receiver: mpsc::Receiver<crate::ws::WsMessageData>,
+    pub session_receiver: crate::capture_budget::CaptureReceiver<ProxySessionDetail>,
+    pub ws_message_receiver: crate::capture_budget::CaptureReceiver<crate::ws::WsMessageData>,
     pub encrypted_tunnel_receiver: mpsc::Receiver<crate::EncryptedTunnelSummary>,
 }
 
@@ -823,7 +993,18 @@ impl TlsManager {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedProxyRequest {
+    /// Captured request body bytes (the first `body_size_bytes` bytes, or the
+    /// first `MAX_CAPTURED_BODY_BYTES` bytes when `body_truncated` is set).
     pub(crate) body: Vec<u8>,
+    /// True total size of the request body in bytes. For a buffered request
+    /// this equals `body.len()`; for a streamed request whose body exceeded the
+    /// capture cap it is the full number of bytes read from the client, while
+    /// `body` only holds the captured prefix (P1-2).
+    pub(crate) body_size_bytes: usize,
+    /// Whether `body` is only a prefix of the request body (request body
+    /// exceeded the capture limit, or streaming ended before the client body
+    /// completed). Surfaces as `requestBody.truncated` in the session detail.
+    pub(crate) body_truncated: bool,
     pub(crate) client_address: Option<String>,
     pub(crate) headers: HeaderMap,
     pub(crate) host: String,
@@ -858,6 +1039,10 @@ pub(crate) struct UpstreamResponse {
     pub(crate) response_body: Vec<u8>,
     pub(crate) response_body_size_bytes: usize,
     pub(crate) response_headers: HeaderMap,
+    /// Upstream HTTP response trailers (e.g. `grpc-status`) captured from the
+    /// wire as raw HeaderMap values so non-UTF-8 trailer bytes are forwarded
+    /// unchanged; the session converts them to display entries separately.
+    pub(crate) trailers: Option<HeaderMap>,
     pub(crate) response_read_ms: u128,
     pub(crate) spooled_response_path: Option<PathBuf>,
     pub(crate) status_code: StatusCode,
@@ -874,6 +1059,9 @@ pub(crate) struct UpstreamResponse {
 impl UpstreamResponse {
     pub(crate) fn clear_spooled_response(&mut self) {
         if let Some(path) = self.spooled_response_path.take() {
+            // Quota follows the response owner, even if the path disappeared.
+            // Release it before dispatching the best-effort file removal.
+            crate::upstream::release_response_spool_bytes(&path);
             // L1: this is invoked from the Drop impl, which runs on the Tokio
             // worker thread that owned the UpstreamResponse. A blocking
             // `fs::remove_file` (slow temp dir, AV scan, networked profile)
@@ -983,8 +1171,10 @@ mod types_tests {
             raw_request_head: None,
             raw_response_head: None,
             request_body: None,
+            request_body_state: None,
             request_headers: Vec::new(),
             response_body: None,
+            response_body_state: None,
             response_headers: Vec::new(),
             map_traces: Vec::new(),
             rewrite_traces: vec![RewriteTrace {
@@ -1029,5 +1219,152 @@ mod types_tests {
         assert!(value.get("clientAddress").is_none());
         assert!(value.get("timing").is_none());
         assert!(value.get("viaUpstreamProxy").is_none());
+    }
+
+    /// Regression (capture budget undercount): the resident-memory estimate
+    /// feeds the shared capture byte budget, so it must count the heap bytes
+    /// of trailers, `timing_source` and the trace structs' string fields —
+    /// not just the struct shells. Shell-only counting let details with large
+    /// trailers or many rules enqueue far more memory than the budget
+    /// admitted.
+    #[test]
+    fn resident_memory_bytes_estimate_counts_trailers_timing_and_trace_strings() {
+        let trailer_value = "t".repeat(4096);
+        let timing_source = "s".repeat(2048);
+        let map_original_url = "o".repeat(1024);
+        let map_target_value = "v".repeat(1024);
+        let rewrite_before = "b".repeat(512);
+        let throttle_message = "m".repeat(256);
+        let detail = ProxySessionDetail {
+            client_address: None,
+            cookies: Vec::new(),
+            failure: None,
+            id: "sess-estimate".to_string(),
+            query_params: Vec::new(),
+            raw_request_head: None,
+            raw_response_head: None,
+            request_body: None,
+            request_body_state: None,
+            request_headers: Vec::new(),
+            response_body: None,
+            response_body_state: None,
+            response_headers: Vec::new(),
+            map_traces: vec![MapTrace {
+                duration_ms: 0,
+                failure_reason: None,
+                local_path: None,
+                mapped_url: None,
+                mode: "map-local".to_string(),
+                original_url: map_original_url.clone(),
+                outcome: "applied".to_string(),
+                rule_id: "rule-1".to_string(),
+                rule_name: "rule".to_string(),
+                source_pattern: "*".to_string(),
+                target_value: map_target_value.clone(),
+            }],
+            rewrite_traces: vec![RewriteTrace {
+                duration_ms: 0,
+                entries: vec![RewriteTraceEntry {
+                    after: None,
+                    before: Some(rewrite_before.clone()),
+                    kind: "header".to_string(),
+                    key: None,
+                    message: None,
+                    sequence: 0,
+                }],
+                outcome: "applied".to_string(),
+                rule_id: "rule-2".to_string(),
+                rule_name: "rewrite".to_string(),
+                rewrite_type: "header".to_string(),
+                stage: "request".to_string(),
+            }],
+            server_ip: None,
+            tls_cipher_suite: None,
+            tls_protocol: None,
+            summary: minimal_session_summary(),
+            script_traces: Vec::new(),
+            throttle_traces: vec![ThrottleTrace {
+                body_bytes: 0,
+                delay_ms: 0,
+                latency_ms: 0,
+                message: Some(throttle_message.clone()),
+                outcome: "applied".to_string(),
+                profile_id: "profile-1".to_string(),
+                profile_name: "profile".to_string(),
+                rule_id: None,
+                rule_name: None,
+                sequence: 0,
+                stage: "response".to_string(),
+                transfer_delay_ms: 0,
+            }],
+            timing: None,
+            timing_source: Some(timing_source.clone()),
+            trailers: Some(vec![ProxyHeaderEntry {
+                name: "x-big-trailer".to_string(),
+                value: trailer_value.clone(),
+                is_pseudo: None,
+            }]),
+            h2_stream_id: None,
+            via_upstream_proxy: None,
+        };
+
+        let counted_heap_bytes = trailer_value.len()
+            + timing_source.len()
+            + map_original_url.len()
+            + map_target_value.len()
+            + rewrite_before.len()
+            + throttle_message.len();
+        let estimate = detail.resident_memory_bytes_estimate();
+        assert!(
+            estimate >= counted_heap_bytes,
+            "estimate must count trailer, timing_source and trace string bytes; \
+             counted heap bytes alone are {counted_heap_bytes}, estimate was {estimate}"
+        );
+    }
+
+    #[test]
+    fn body_capture_state_uses_lowercase_wire_and_database_values() {
+        assert_eq!(
+            serde_json::to_value(BodyCaptureState::Empty).unwrap(),
+            "empty"
+        );
+        assert_eq!(
+            serde_json::to_value(BodyCaptureState::Present).unwrap(),
+            "present"
+        );
+        assert_eq!(
+            serde_json::to_value(BodyCaptureState::Dropped).unwrap(),
+            "dropped"
+        );
+        assert_eq!(BodyCaptureState::Empty.as_str(), "empty");
+        assert_eq!(BodyCaptureState::Present.as_str(), "present");
+        assert_eq!(BodyCaptureState::Dropped.as_str(), "dropped");
+        assert_eq!(BodyCaptureState::Dropped.to_string(), "dropped");
+        assert_eq!(
+            BodyCaptureState::parse(" dropped "),
+            Some(BodyCaptureState::Dropped)
+        );
+        assert_eq!(
+            BodyCaptureState::parse("PRESENT"),
+            Some(BodyCaptureState::Present)
+        );
+        assert_eq!(
+            BodyCaptureState::parse("empty"),
+            Some(BodyCaptureState::Empty)
+        );
+        // Legacy/unknown values are never guessed at.
+        assert_eq!(BodyCaptureState::parse(""), None);
+        assert_eq!(BodyCaptureState::parse("unknown"), None);
+
+        let body = ProxyBodyReference::from_decoded_bytes(
+            b"hello".to_vec(),
+            Some("text/plain".to_string()),
+            5,
+            false,
+            true,
+            Some(BodyLayerSource::Decoded),
+        );
+        let value = serde_json::to_value(&body).unwrap();
+        assert_eq!(value["bodyLayerSource"], "decoded");
     }
 }

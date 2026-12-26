@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import PhoneIphoneRoundedIcon from "@mui/icons-material/PhoneIphoneRounded";
 import { Alert, AlertTitle, Box, Button, Paper, Stack, Typography } from "@mui/material";
@@ -7,6 +7,7 @@ import { useLocation, useSearchParams } from "react-router-dom";
 import {
   coerceAppError,
   DEFAULT_PROXY_PORT,
+  isTrustRemovalReport,
   type TrustRemovalFailure,
 } from "@aiproxy/shared-types";
 
@@ -29,11 +30,10 @@ import {
   captureTargetTabId,
   type CaptureTarget,
 } from "./CaptureTargetSelector";
-import { DesktopCertificateTab } from "./DesktopCertificateTab";
+import { DesktopCertificateTab, DiagnosticsCard } from "./DesktopCertificateTab";
 import { PlatformTrustGuide } from "./PlatformTrustGuide";
 import { MobileSetupTab } from "./MobileSetupTab";
-
-type MobileQuickActionsPanel = "ios" | "android" | "harmony";
+import type { MobilePlatform } from "./MobilePlatformSetupCard";
 
 // Outcome of a completed (or failed) removal, rendered under the status card.
 type RemoveFeedback =
@@ -41,6 +41,8 @@ type RemoveFeedback =
   | {
       kind: "partial";
       failed: TrustRemovalFailure[];
+      fileRemovalError?: string;
+      restartError?: string;
       systemProxyError?: string;
       workspacePersistWarning?: string;
     }
@@ -81,6 +83,16 @@ function RemoveFeedbackAlert({
     return (
       <Alert severity="warning" onClose={onDismiss}>
         <AlertTitle>{t("certificatesPage.remove.partialTitle")}</AlertTitle>
+        {feedback.fileRemovalError && (
+          <Typography variant="body2">
+            {t("certificatesPage.remove.fileErrorHint", { error: feedback.fileRemovalError })}
+          </Typography>
+        )}
+        {feedback.restartError && (
+          <Typography variant="body2">
+            {t("certificatesPage.remove.restartErrorHint", { error: feedback.restartError })}
+          </Typography>
+        )}
         {feedback.failed.length > 0 && (
           <Typography variant="body2" sx={{ mb: 1 }}>
             {t("certificatesPage.remove.manualHint")}
@@ -199,14 +211,12 @@ export function CertificatesPage() {
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const [removeFeedback, setRemoveFeedback] = useState<RemoveFeedback | null>(null);
   const { data: proxyStatus } = useProxyStatus();
-  const iosQuickActionsRef = useRef<HTMLDivElement | null>(null);
-  const androidQuickActionsRef = useRef<HTMLDivElement | null>(null);
-  const harmonyQuickActionsRef = useRef<HTMLDivElement | null>(null);
+  const mobilePlatformRef = useRef<HTMLDivElement | null>(null);
 
   const requestedTab = searchParams.get("tab");
   const tab: CaptureTarget = requestedTab === "mobile" ? "mobile" : "desktop";
   const requestedPanel = searchParams.get("panel");
-  const initialPanel: MobileQuickActionsPanel | null =
+  const initialPanel: MobilePlatform | null =
     requestedPanel === "ios" || requestedPanel === "android" || requestedPanel === "harmony"
       ? requestedPanel
       : null;
@@ -224,30 +234,6 @@ export function CertificatesPage() {
     nextParams.delete("panel");
     setSearchParams(nextParams, { replace: true });
   };
-
-  useEffect(() => {
-    if (tab !== "mobile" || !initialPanel) {
-      return;
-    }
-
-    const target =
-      initialPanel === "ios"
-        ? iosQuickActionsRef.current
-        : initialPanel === "android"
-          ? androidQuickActionsRef.current
-          : harmonyQuickActionsRef.current;
-    if (!target) {
-      return;
-    }
-
-    const animationFrameId = window.requestAnimationFrame(() => {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-
-    return () => {
-      window.cancelAnimationFrame(animationFrameId);
-    };
-  }, [initialPanel, location.key, tab]);
 
   const handleGenerate = () => {
     setRemoveFeedback(null);
@@ -280,6 +266,17 @@ export function CertificatesPage() {
 
   const handleRefresh = () => {
     refetch();
+  };
+
+  // A platform deep link is consumed once the user picks a platform in the
+  // unified device setup card; drop `panel` so a reload no longer forces it.
+  const handleMobilePlatformChange = () => {
+    if (!searchParams.has("panel")) {
+      return;
+    }
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("panel");
+    setSearchParams(nextParams, { replace: true });
   };
 
   const handleRequestRemove = () => {
@@ -317,7 +314,27 @@ export function CertificatesPage() {
       },
       onError: (error) => {
         setRemoveConfirmOpen(false);
-        setRemoveFeedback({ kind: "error", message: coerceAppError(error).message });
+        const { message, details } = coerceAppError(error);
+        if (!details || !isTrustRemovalReport(details.trustRemoval)) {
+          setRemoveFeedback({ kind: "error", message });
+          return;
+        }
+        const {
+          fileRemovalError,
+          restartError,
+          systemProxyHandbackError,
+          workspacePersistWarning,
+        } = details;
+        setRemoveFeedback({
+          kind: "partial",
+          failed: details.trustRemoval.failed,
+          ...(typeof fileRemovalError === "string" && { fileRemovalError }),
+          ...(typeof restartError === "string" && { restartError }),
+          ...(typeof systemProxyHandbackError === "string" && {
+            systemProxyError: systemProxyHandbackError,
+          }),
+          ...(typeof workspacePersistWarning === "string" && { workspacePersistWarning }),
+        });
       },
     });
   };
@@ -367,6 +384,7 @@ export function CertificatesPage() {
               loading: isLoading,
               hasCert: Boolean(status?.certPath),
               trusted: Boolean(status?.trusted),
+              trustCheckFailed: status?.trustCheckFailed === true,
             }}
           />
         </Box>
@@ -385,6 +403,7 @@ export function CertificatesPage() {
                 generating={generateMutation.isPending}
                 installing={installMutation.isPending}
                 removing={removeMutation.isPending}
+                showDiagnostics={false}
                 onGenerate={handleGenerate}
                 onInstall={handleInstall}
                 onRefresh={handleRefresh}
@@ -396,21 +415,25 @@ export function CertificatesPage() {
                   onDismiss={() => setRemoveFeedback(null)}
                 />
               )}
-              {status?.trusted && <MobileCaptureCallout onOpen={() => handleTabChange("mobile")} />}
+              {status?.trusted && !status?.trustCheckFailed && (
+                <MobileCaptureCallout onOpen={() => handleTabChange("mobile")} />
+              )}
               <PlatformTrustGuide currentPlatform={status?.platform ?? "windows"} />
+              <DiagnosticsCard />
               <CertificateRiskNotes />
             </Stack>
           )}
 
           {tab === "mobile" && (
             <MobileSetupTab
-              androidQuickActionsRef={androidQuickActionsRef}
-              harmonyQuickActionsRef={harmonyQuickActionsRef}
+              initialPanel={initialPanel}
+              onPlatformChange={handleMobilePlatformChange}
+              platformSetupRef={mobilePlatformRef}
+              scrollRequestKey={location.key}
               proxyPort={proxyStatus?.port ?? DEFAULT_PROXY_PORT}
               proxyRunning={proxyStatus?.running ?? false}
               sslEnabled={proxyStatus?.sslEnabled ?? false}
               hasCert={!!status?.certPath}
-              iosQuickActionsRef={iosQuickActionsRef}
             />
           )}
         </Box>

@@ -1,12 +1,14 @@
 [workspace]
 members = [
   "apps/desktop/src-tauri",
+  "crates/adb",
   "crates/agent-control",
   "crates/capture-cli",
   "crates/capture-store",
   "crates/db",
   "crates/mcp-server",
   "crates/proxy-core",
+  "crates/protobuf",
   "crates/rule-engine",
   "crates/sys-util",
   "crates/tls-manager",
@@ -14,9 +16,9 @@ members = [
 resolver = "2"
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "Apache-2.0"
-version = "0.15.0"
+version = "0.21.1"
 repository = "https://github.com/small-dream/AIProxy"
 
 [profile.release]

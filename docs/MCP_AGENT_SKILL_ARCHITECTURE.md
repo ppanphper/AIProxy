@@ -3,13 +3,12 @@
 ## 1. 文档信息
 
 - 文档类型：技术方案与总体架构
-- 文档状态：`Current v4.1（读取 + 受控操作 + 复现闭环 + 代理内构造请求 + 自动化实验 + 仅句柄的计划应用与统一 Patch；v1 只读基线保留为历史背景）`
+- 文档状态：`Current v4.2（读取 + 受控操作 + 复现闭环 + 代理内构造请求 + 自动化实验 + Protobuf / gRPC 只读解码；v1 只读基线保留为历史背景）`
 
 > 历史说明：本文最初记录 v1 只读架构。v3.0 通过 ADR-007 引入受权限约束的本地 IPC 控制，v3.1 通过 ADR-008 引入受限诊断，v3.2 通过 ADR-009 引入直连重放、结构化失败原因与内存临时 Agent 规则，v3.3 通过 ADR-010 引入数据库权威自动化状态、统一运行时快照、资源级回滚与三级证据。当前工具契约、权限与错误码以 `docs/API_SPEC.md`、ADR-007、ADR-008、ADR-009 与 `docs/DECISIONS/ADR-010-automation-runtime-and-evidence.md` 为准；下文的“只读”“写操作后置”等描述仅保留为历史基线。
-> 实现说明：2026-10-18 已落地 schema 2.1、字段提取、批量字段读取、结构化比较与可配置脱敏；2026-10-29 已落地 schema 3.1、受控诊断工具与白名单日志读取；2026-10-30 已落地 schema 3.2、`wait_for_sessions`、cURL 导出、失败原因、请求重放、临时 Agent 规则，以及 Skill 3.3 的大 JSON 流式按需提取；2026-11-04 已落地 schema 3.3、8 个自动化工具、Rewrite + Map Local 实验闭环、资源级回滚，以及加入三态权限与限时授权语义的 Skill 3.5；2026-11-05 已将 `textQuery` 升级为 16 MiB 流式脱敏搜索并发布 Skill 3.6。实际模块、命令、客户端路径与验证结果见文末「实现状态」。
+> 实现说明：2026-12-20 已落地工具契约 4.2（Skill 4.5），additive 新增 `list_protobuf_descriptors`、`decode_session_protobuf`，并为 `get_session_body` / `get_session_fields` / `search_session_fields` / `compare_sessions` 增加可选 `decode: "protobuf"`；只读已确认绑定的已完成会话，默认脱敏投影，headless 不开放字段解码，旧库返回 `SCHEMA_INCOMPATIBLE`；详细契约以 `API_SPEC.md` 为准。2026-10-18 已落地 schema 2.1、字段提取、批量字段读取、结构化比较与可配置脱敏；2026-10-29 已落地 schema 3.1、受控诊断工具与白名单日志读取；2026-10-30 已落地 schema 3.2、`wait_for_sessions`、cURL 导出、失败原因、请求重放、临时 Agent 规则，以及 Skill 3.3 的大 JSON 流式按需提取；2026-11-04 已落地 schema 3.3、8 个自动化工具、Rewrite + Map Local 实验闭环、资源级回滚，以及加入三态权限与限时授权语义的 Skill 3.5；2026-11-05 已将 `textQuery` 升级为 16 MiB 流式脱敏搜索并发布 Skill 3.6。实际模块、命令、客户端路径与验证结果见文末「实现状态」。
 - 更新日期：`2026-11-04`
 - 适用范围：AIProxy Desktop、Rust 核心、`aiproxy-mcp` sidecar、Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness 等 Agent 客户端
-- 配套产品规划：`docs/MCP_AGENT_SKILL_PLAN.md`
 - 关联事实源：
   - `docs/PRD.md`
   - `docs/ARCHITECTURE.md`
@@ -258,7 +257,7 @@ crates/mcp-server/
 - 每个工具提供 JSON Schema，`additionalProperties: false`。
 - 工具描述必须包含：什么时候使用、什么时候不要使用、返回什么、是否会截断。
 - 工具列表按领域稳定排序，避免 Agent 每次看到不同顺序。
-- `meta.schemaVersion` 使用工具契约版本；当前为 `4.1`。MCP 协议版本由 SDK 协商，不硬编码日期。
+- `meta.schemaVersion` 使用工具契约版本；当前为 `4.2`。MCP 协议版本由 SDK 协商，不硬编码日期。
 - MVP 只声明 tools；Resources 与 Prompts 在 Phase 2 评估，避免过早扩大协议面。
 - 工具列表按能力裁剪：缺少某个可选表时，不向 Agent 宣告依赖它的工具；直接调用未宣告工具返回 `SCHEMA_INCOMPATIBLE`。
 - 权限状态不改变工具 schema：权限关闭的工具仍然出现在工具列表中，调用时返回 `PERMISSION_DENIED`，便于 Agent 告诉用户开启哪个开关。
@@ -419,6 +418,8 @@ SQL 必须留在 `aiproxy-db`，MCP 只负责把工具参数映射为查询对�
 - 表单输出：`encoding="form"`、`formFormat=urlencoded|multipart`、`formParamCount`（Body 中的参数总数）、`formParams`、`formParamsTruncated`。每项包含 `name`、`found`、`value`、`valueType=text|file|binary|missing`、`sizeBytes`、`truncated`；文件项只返回 `fileName`、`contentType`、`sizeBytes`，不返回内容。
 - 表单预算：最多 200 个参数，单值 64 KiB，单次表单负载 512 KiB；超限置 `formParamsTruncated=true` 并在 `truncatedReasons` 标记 `resultLimit`。值按参数名和格式脱敏，`redactedFields` 汇总命中规则。
 - `get_session_fields` 一次接受最多 20 个 session 和 20 个 JSON paths，流式处理并用 256 MiB 批量预算限制总扫描量；每个 session 独立返回成功或错误，适合批量比较同一实验字段。
+- `get_session_fields` 的响应组装受 `maxResponseBytes` 约束：逐 session 懒加载 Body 并按剩余预算抽取，达到预算时返回 `data.hasMore=true`、`data.nextSessionIndex`（本次 `sessionIds` 的续查下标）与 `meta.truncatedReason="responseBudget"`；仅字段抽取限额裁剪为 `omittedByResultLimit`/`resultLimit`，首个 item 都放不下才顶层 `RESULT_TOO_LARGE`。`get_session_body(part="both")` 的 request/response 两侧共享单次响应预算；单侧 `jsonPaths` 预算以 `maxResponseBytes - 512` 为限且不超过 960 KiB。
+- `get_websocket_messages` 逐页受 `maxResponseBytes` 约束：先读取元数据与 `payload_bytes`，再在剩余预算内按 UTF-8 安全前缀读取并脱敏 payload；预算截断 item 带 `payloadTruncated=true`、`payloadTruncatedReason="responseBudget"`、`payloadReturnedBytes`，`meta.truncatedReason="responseBudget"`，`nextCursor` 指向最后返回消息之后；`truncated` 仍只表示抓包重组截断，最小项放不下返回 `RESULT_TOO_LARGE`。
 - 二进制、压缩格式或不支持的 MIME 只返回大小、哈希和摘要，不返回原始字节。
 
 Body 路径安全：
@@ -499,7 +500,7 @@ MCP `tools/call` 的结果映射：
   "ok": true,
   "data": {},
   "meta": {
-    "schemaVersion": "4.1",
+    "schemaVersion": "4.2",
     "dataFreshness": "persisted",
     "latestSessionAt": "2026-10-17T10:12:00Z",
     "captureStatus": "running",
@@ -523,7 +524,7 @@ MCP `tools/call` 的结果映射：
     "message": "Body reading is disabled. Enable readBodies in AIProxy Settings > Agent Access.",
     "retryable": false
   },
-  "meta": {"schemaVersion": "4.1", "tookMs": 2}
+  "meta": {"schemaVersion": "4.2", "tookMs": 2}
 }
 ```
 
@@ -544,10 +545,10 @@ MCP `tools/call` 的结果映射：
 | `search_sessions` | `readSessions` | `session_summaries` + 可选 `session_details` | 20 条，最大 100 | 只返回摘要；支持 path、query、since、失败筛选、排序、compact（含 host）与 fields |
 | `wait_for_sessions` | `readSessions` | `session_summaries` | 最长 30 秒；默认 15 秒 | 等待新完成的匹配会话；返回 `satisfied`、`timedOut`、`items`、`watermark` 与抓包未运行提示；不是实时流 |
 | `get_session` | `readSessions` | `session_summaries` + `session_details` | Header 限量；默认不含 Body | 返回 Timing、TLS、HTTP/2、规则 trace 与结构化 `failure`；`redactionMode` 控制 Cookie |
-| `get_session_body` | `readBodies` | Body Store | 分页 256 KiB/次；textQuery 16 MiB；jsonPaths 单 Body 64 MiB | `part` 必填（request/response）；支持 metadata、流式 jsonPaths、textQuery、表单参数（`includeFormParams` / `formParamNames`）、分页和明确截断原因 |
-| `get_session_fields` | `readBodies` | Body Store | 20 个 session × 20 个 path；单 Body 64 MiB；批量 256 MiB | `part` 必填；流式批量提取同一字段，单项失败不拖垮整批 |
+| `get_session_body` | `readSessions` + `readBodies`（raw/base64 另需 `readRawBodies`） | Body Store | 分页 256 KiB/次；textQuery 16 MiB；jsonPaths 单 Body 64 MiB；响应受 `maxResponseBytes` 预算 | `part` 必填（request/response/both）；支持 metadata、流式 jsonPaths、textQuery、表单参数（`includeFormParams` / `formParamNames`）、分页和明确截断原因；`part="both"` 两侧共享响应预算 |
+| `get_session_fields` | `readSessions` + `readBodies` | Body Store | 20 个 session × 20 个 path；单 Body 64 MiB；批量 256 MiB；响应受 `maxResponseBytes` 预算 | `part` 必填；流式批量提取同一字段，单项失败不拖垮整批；预算停止返回 `hasMore`/`nextSessionIndex`，字段限额为 `omittedByResultLimit` |
 | `export_session_as_curl` | `readSessions`；raw 另需 `readRawBodies` | 会话详情 + Body Store | 文本 Body 最多 64 KiB | 生成 POSIX / PowerShell cURL；仅本次导出生成的独立标记会转为环境变量占位符，抓包文本中的相似前缀保持字面量；省略项与原因写入 `omitted` |
-| `get_websocket_messages` | `readWebSocket` | `ws_messages` | 50 条，最大 100 | 二进制只返回摘要 |
+| `get_websocket_messages` | `readWebSocket` | `ws_messages`（元数据分页 + 预算前缀） | 50 条，最大 100；响应受 `maxResponseBytes` 预算 | 二进制只返回摘要；预算截断 item 带 `payloadTruncated*`/`payloadReturnedBytes`，`nextCursor` 续页 |
 | `get_insights` | `readSessions` | Insights | byHost 50，groups 50，ranking 20 | 复用现有聚合；支持 host/path/queryParam 分组与 `byFailureKind` |
 | `compare_sessions` | `readSessions` + 可选 `readBodies` | 会话详情 + Body | 两侧各最多扫描 8 MiB | 单请求比较；Body 需显式请求；扫描截断返回 `BODY_TOO_LARGE` |
 | `get_app_status` | Agent Access 已启用 | 本地控制通道 + 心跳 | 无 | 返回应用/控制/抓包/证书/工作区/系统代理状态；不自动启动应用 |
@@ -612,7 +613,7 @@ Agent 规则只存在于桌面进程内存，应用重启即失效；它们不�
     ]
   },
   "meta": {
-    "schemaVersion": "4.1",
+    "schemaVersion": "4.2",
     "dataFreshness": "persisted",
     "truncated": false,
     "redacted": true,
@@ -673,7 +674,7 @@ Agent 规则只存在于桌面进程内存，应用重启即失效；它们不�
     "hash": { "algorithm": "sha256", "value": "…", "scope": "decodedBody" }
   },
   "meta": {
-    "schemaVersion": "4.1",
+    "schemaVersion": "4.2",
     "dataFreshness": "persisted",
     "redacted": true,
     "truncated": false,
@@ -748,10 +749,10 @@ Agent 规则只存在于桌面进程内存，应用重启即失效；它们不�
 | `search_sessions` | 是 | 无 | 摘要查询 |
 | `wait_for_sessions` | 是 | 无 | 长轮询新完成的会话；不是实时流 |
 | `get_session` | 是 | 无 | 默认不含 Body |
-| `get_session_body` | 否 | `readBodies` | 文本脱敏模式 |
+| `get_session_body` | 否 | `readSessions` + `readBodies` | 所有模式统一需要会话访问与正文权限；raw/base64 另需 `readRawBodies` |
 | `get_session_body` + `raw` | 否 | `readRawBodies` | 高风险，审计记录 |
 | `export_session_as_curl` | 是 | 可选 `readBodies`；raw 需 `readRawBodies` | 脱敏值以环境变量占位符返回 |
-| `get_websocket_messages` | 否 | `readWebSocket` | 二进制仅摘要 |
+| `get_websocket_messages` | 否 | `readWebSocket` | 二进制仅摘要；不额外要求 `readSessions`/`readBodies` |
 | `get_insights` | 是 | 无 | 聚合结果 |
 | `compare_sessions` | 是 | 可选 `readBodies` | Body diff 需要 Body 权限 |
 | `configure_workspace`、`start_capture`、`stop_capture` | 否 | `controlCapture` | 控制通道写操作 |
@@ -812,9 +813,9 @@ stdio 模式消除了网络监听面，但不能阻止同一系统用户下的�
 
 | 模式 | 权限 | 行为 |
 |---|---|---|
-| `metadata` | `readBodies` | 只返回 wire/decoded size、MIME、是否可读；无 offset |
-| `redacted-text` | `readBodies` | 返回脱敏文本、目标 JSON 字段或表单参数；已知敏感字段替换，支持 `jsonPaths` / `textQuery` / `includeFormParams` / `formParamNames` |
-| `base64` | `readBodies` | 仅用于明确支持的二进制预览；MVP 默认关闭 |
+| `metadata` | `readSessions` + `readBodies` | 只返回 wire/decoded size、MIME、是否可读；无 offset |
+| `redacted-text` | `readSessions` + `readBodies` | 返回脱敏文本、目标 JSON 字段或表单参数；已知敏感字段替换，支持 `jsonPaths` / `textQuery` / `includeFormParams` / `formParamNames` |
+| `base64` | `readSessions` + `readBodies` + `readRawBodies` | 仅用于明确支持的二进制预览；MVP 默认关闭 |
 | `raw` | `readRawBodies` | 返回原始文本/字节，必须记录审计并提示风险 |
 
 `offset` / `maxBytes` 是 UTF-8 字节偏移，不是字符数；返回 `isUtf8`，避免 Agent 误判多字节字符边界。`redacted-text` 的 offset 基于脱敏后的完整文本视图，`raw` / `base64` 基于解码 Body。
@@ -946,8 +947,8 @@ Skill 不存放用户数据、API key 或抓包样本；示例只使用合成的
 ---
 name: aiproxy
 description: Analyze captured HTTP/WebSocket traffic and diagnose AIProxy failures through MCP. Use when the user mentions AIProxy, packet capture, proxy traffic, failing requests, latency regressions, header/body differences, Timing, WebSocket, AB experiment cohorts, setup/certificate/control-channel failures, or asks for evidence by sessionId. 当用户提到 AIProxy、抓包、网络请求、接口调试、Timing、WebSocket、AB 实验分组，或需要以 sessionId 为证据分析流量、排查 AIProxy 设置与连接故障时使用。
-version: 4.4
-mcpSchemaMin: 4.1
+version: 4.6
+mcpSchemaMin: 4.2
 ---
 
 # AIProxy traffic analysis

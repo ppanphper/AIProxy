@@ -45,8 +45,15 @@ impl ConnectionMode {
 /// it is created inside HttpProxyService::call for each request.
 pub(crate) struct ConnectionContext {
     pub mode: ConnectionMode,
+    /// Closed when this listener retires. Test-only contexts may have no listener.
+    pub stopped: Option<tokio::sync::watch::Receiver<()>>,
     pub client_addr: SocketAddr,
     pub session_sender: mpsc::Sender<ProxySessionDetail>,
+    /// Byte budget shared by the capture channels for this proxy server.
+    /// `None` only in in-crate unit tests that construct raw channels directly;
+    /// servers started through `start_proxy_server*` always set a budget.
+    pub capture_budget: Option<Arc<crate::capture_budget::CaptureBudget>>,
+    pub grpc_live: crate::GrpcLiveStore,
     #[allow(dead_code)]
     pub ws_message_sender: mpsc::Sender<crate::ws::WsMessageData>,
     pub rewrite_manager: Option<Arc<RewriteManager>>,
@@ -76,4 +83,34 @@ pub(crate) struct ConnectionContext {
     /// upgraded connection off, so the WS relay path acquires an owned permit
     /// from here to keep long-lived WebSocket relays counted.
     pub connection_semaphore: Arc<Semaphore>,
+}
+
+impl ConnectionContext {
+    pub(crate) fn retired(&self) -> bool {
+        self.stopped
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().is_err())
+    }
+
+    /// Send one session capture through the byte-budgeted side channel.
+    ///
+    /// Callers on the forwarding path use `CaptureSendMode::Pending`, which
+    /// never waits and reserves the byte/queue resources of its terminal.
+    /// Terminal records use `CaptureSendMode::Terminal`: a terminal for an
+    /// admitted pending is guaranteed (degraded to a bodyless summary if the
+    /// budget is exhausted); a terminal for a session without a pending record
+    /// is bounded by `TimeoutKind::CaptureSend`.
+    pub(crate) async fn send_session(
+        &self,
+        detail: ProxySessionDetail,
+        mode: crate::capture_budget::CaptureSendMode,
+    ) -> Result<(), crate::capture_budget::CaptureSendFailure> {
+        crate::capture_budget::send_session_capture(
+            &self.session_sender,
+            self.capture_budget.as_deref(),
+            detail,
+            mode,
+        )
+        .await
+    }
 }

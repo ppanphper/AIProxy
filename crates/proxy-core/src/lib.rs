@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use brotli::Decompressor;
 use chrono::{DateTime, Utc};
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use http::header::{
     CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING,
 };
@@ -29,6 +29,10 @@ use tokio::{
 use url::Url;
 use uuid::Uuid;
 
+/// Re-exported so capture/store consumers can name the recorded outer HTTP
+/// encoding provenance without depending on the protobuf crate directly.
+pub use aiproxy_protobuf::BodyLayerSource;
+
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const READ_BUFFER_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
@@ -55,20 +59,49 @@ pub const AUTOMATION_VERIFICATION_HEADER: &str = "x-aiproxy-automation-verificat
 /// proxy strips the header before forwarding so it never reaches upstream.
 pub const AGENT_REQUEST_MARKER_HEADER: &str = "x-aiproxy-agent-request";
 
+/// Configure a reqwest client builder with AIProxy's shared rustls provider and
+/// bundled Mozilla root certificates.
+///
+/// reqwest 0.13 verifies HTTPS against the platform trust store by default.
+/// Merging the compiled-in Mozilla roots preserves HTTPS requests on Linux
+/// hosts without a system CA bundle, matching reqwest 0.12's `rustls-tls`.
+pub fn apply_default_reqwest_tls(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    aiproxy_tls_manager::client::ensure_ring_crypto_provider_installed();
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| match reqwest::Certificate::from_der(der.as_ref()) {
+            Ok(certificate) => Some(certificate),
+            Err(error) => {
+                tracing::error!(
+                    event = "bundled_root_cert_parse_failed",
+                    error = %error,
+                    "bundled_root_cert_parse_failed"
+                );
+                None
+            }
+        });
+    builder.tls_certs_merge(roots)
+}
+
 mod breakpoints;
+mod capture_budget;
 mod connect;
 mod connection;
 mod context;
 mod encrypted_tunnel;
 mod error;
+pub mod grpc_client;
+mod grpc_live;
 mod host_pattern;
 mod http_io;
 mod http_proxy;
+mod request_stream;
 mod rules;
 mod server;
 mod ssl_proxying;
 mod ssl_proxying_defaults;
 mod stream;
+mod streaming;
 mod timeouts;
 mod timing_connector;
 mod types;
@@ -78,6 +111,8 @@ mod upstream_proxy;
 pub mod ws;
 mod ws_upgrade;
 
+#[cfg(test)]
+mod streaming_tests;
 #[cfg(test)]
 mod tests;
 
@@ -93,11 +128,14 @@ pub use breakpoints::{
     BreakpointReleaseReason, BreakpointReleased, BreakpointResolution, BreakpointRule,
     BreakpointStage, MockResponse,
 };
+pub use capture_budget::CaptureReceiver;
 pub use context::{ProxyConfig, ProxyManagers};
 pub use encrypted_tunnel::{
     format_timestamp, EncryptedTunnelReason, EncryptedTunnelStatus, EncryptedTunnelSummary,
 };
 pub use error::ProxyError;
+pub use grpc_client::*;
+pub use grpc_live::{GrpcLiveStore, LiveGrpcFrameInfo, LiveGrpcMessage, LiveGrpcSnapshot};
 pub use rules::{
     evaluate_offline, json_field_paths_overlap, paired_rule_managers, read_json_field,
     session_rewrite_url_matches, set_json_path_from_str, supports_response_body_rewrite,
@@ -108,7 +146,8 @@ pub use rules::{
     ThrottleRuntimeStats, ThrottleTrace, SESSION_REWRITE_MATCH_TYPE,
 };
 pub use server::{
-    send_direct_request, send_direct_request_bytes, start_loopback_proxy_server, start_proxy_server,
+    prepare_proxy_server, send_direct_request, send_direct_request_bytes,
+    start_loopback_proxy_server, start_proxy_server,
 };
 pub use ssl_proxying::{
     SslProxyEntry, SslProxyingConfig, SslProxyingDecision, SslProxyingSettings,
@@ -116,9 +155,10 @@ pub use ssl_proxying::{
 pub use ssl_proxying_defaults::default_ssl_proxying_exclusions;
 pub use timing_connector::{ConnectionTiming, TimingConnector};
 pub use types::{
-    get_local_ip_addresses, infer_protocol_metadata, ProxyBodyReference, ProxyHeaderEntry,
-    ProxyProtocolMetadata, ProxyRuntimeConfig, ProxyServerHandle, ProxySessionDetail,
-    ProxySessionSummary, ProxyTimingBreakdown, SessionFailure, StartedProxyServer, TlsManager,
+    get_local_ip_addresses, infer_protocol_metadata, BodyCaptureState, ProxyBodyReference,
+    ProxyHeaderEntry, ProxyProtocolMetadata, ProxyRuntimeConfig, ProxyServerHandle,
+    ProxySessionDetail, ProxySessionSummary, ProxyTimingBreakdown, SessionFailure,
+    StartedProxyServer, TlsManager,
 };
 pub use upstream_proxy::{
     bypass_matches, default_bypass_patterns, probe_upstream_proxy, UpstreamProxyConfig,
@@ -170,17 +210,23 @@ pub(crate) use http_io::{
     build_body_reference, build_cookie_entries, build_header_entries_from_httparse_headers,
     build_header_entries_from_map, build_pending_session_detail, build_query_params,
     build_raw_http_head, build_request_path, build_session_detail, build_session_summary,
-    build_upstream_headers, build_upstream_headers_from_entries, find_header_end,
-    hop_by_hop_strip_set, is_pseudo_header_name, map_io_error, resolve_target_url,
-    should_skip_request_header, should_strip_hop_by_hop, write_plain_text_response,
-    OwnedPrefixedStream, SessionSummaryInput,
+    build_upstream_headers, build_upstream_headers_from_entries, client_accepts_trailers,
+    content_encoding_chain, declared_trailer_names, find_header_end,
+    has_non_identity_content_encoding, hop_by_hop_strip_set, is_pseudo_header_name, map_io_error,
+    resolve_target_url, sanitize_trailer_headers, should_skip_request_header,
+    should_strip_hop_by_hop, write_plain_text_response, OwnedPrefixedStream, SessionSummaryInput,
 };
 pub(crate) use http_proxy::HttpProxyService;
 pub(crate) use rules::{
     apply_request_runtime_rules_with_snapshot, apply_request_script_rules, apply_request_throttle,
     apply_response_rewrite_rules_with_snapshot, apply_response_script_rules, capture_rule_snapshot,
-    evaluate_response_throttle, resolve_dns_override, throttle_response_body,
-    throttle_selection_matches_stage, RequestRuntimeOutcome, RuntimeRuleSnapshot,
-    ThrottleRuntimeSelection,
+    chunk_delay_ms, evaluate_response_throttle, method_matches, pattern_matches,
+    request_map_rule_matches, request_rewrite_rules_match, request_script_rules_match,
+    resolve_dns_override, response_script_rules_match, rule_stage_matches,
+    streaming_response_rewrite_kind, strip_streaming_body_rewrite_headers, throttle_response_body,
+    throttle_selection_for_request, throttle_selection_matches_stage, transfer_delay_ms,
+    RequestRuntimeOutcome, RuntimeRuleSnapshot, StreamingResponseRewrite, StreamingRewriteKind,
+    ThrottleRuntimeSelection, MAX_SSE_EVENT_BYTES, MAX_SSE_REWRITE_OUTPUT_BYTES,
+    THROTTLE_CHUNK_BYTES,
 };
 pub(crate) use types::{ParsedProxyRequest, UpstreamResponse};

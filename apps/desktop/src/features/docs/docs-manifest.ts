@@ -53,6 +53,12 @@ export const docsEntries: DocsEntry[] = [
     order: 2,
   },
   {
+    slug: "protobuf-grpc",
+    titleKey: "docsPage.entries.protobufGrpc",
+    group: "capture",
+    order: 3,
+  },
+  {
     slug: "rewrite-rules",
     titleKey: "docsPage.entries.rewriteRules",
     group: "rules",
@@ -87,6 +93,12 @@ export const docsEntries: DocsEntry[] = [
     titleKey: "docsPage.entries.mapRules",
     group: "rules",
     order: 5,
+  },
+  {
+    slug: "streaming-and-workspace-scope",
+    titleKey: "docsPage.entries.streamingAndWorkspaceScope",
+    group: "rules",
+    order: 6,
   },
   {
     slug: "collections-and-environments",

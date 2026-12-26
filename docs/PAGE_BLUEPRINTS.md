@@ -202,6 +202,11 @@ type SessionsPageState = {
   };
   tree: {
     expandedKeys: string[]; // host key + host::path branch key + "__encrypted__"
+    listOptions: {
+      sort: "capture" | "newest" | "duration" | "size";
+      pinnedIds: ReadonlySet<string>;
+      markedIds: ReadonlySet<string>;
+    };
   };
   hostFilters: {
     focusedHost: string | null;
@@ -266,7 +271,11 @@ Sessions polling returns captured sessions
    (Encrypted tunnels are cleared with sessions in the same operation)
 ```
 
-**事件批处理（M1）：** `useSessionEvents`（由 `AppShell` 挂载）订阅会话事件，`session-upsert` 与 `session-remove` 共用 100ms 批处理缓冲区。单次批处理刷新中，容器状态和 React Query 缓存同时更新。
+桌面全量清空保留命令发出后导入的 HAR、所属标签和详情。数据库回滚时，之前关闭的标签只恢复全局记录，等待刷新到界面的新抓包继续进入活动标签。更换端口未成功时，向导和清单卡都使用实际监听端口确认手动代理，启用 SSL 直接交给原生启动命令执行预检与重启。
+
+**事件批处理**　`AppShell` 挂载 `useSessionEvents`，在 100ms 窗口内批量合并 `session-upsert`、`session-remove` 与 `session-completed`。容器状态和 React Query 缓存同步更新。完成索引只接收已提交的完成记录，同一会话保留最高序号，供 Inspector 与 Compare 按会话 ID 订阅。删除、容量回收和清空同步清理索引及待处理事件，清空会使先前的历史请求失效。清空失败收到 `sessions-restored` 后重新读取已提交的完成记录。
+
+**组内排序与单条标记**　每个 `SessionContainer` 独立维护 `listOptions`。搜索框旁的下拉菜单控制同一目录下请求的排序。默认按抓包顺序，也可按开始时间、耗时或体积降序显示，值相同则保留抓包顺序。置顶优先于排序，旗帜只作提示。两种状态均按 ID 维护，不改变摘要内容、导出顺序和容量回收规则。移除请求或关闭容器时清理对应状态。
 
 **搜索/筛选防抖（M1）：** SessionExplorer 全字段搜索输入和 WS Messages 搜索输入均使用 `useDebouncedValue` hook（150ms 延迟），避免高频输入触发不必要的重新渲染或查询。全字段搜索词随会话容器存储（`searchValue`），切换容器各自保留。
 
@@ -288,6 +297,7 @@ User right clicks a session leaf node
    compose from session
    repeat request directly
    export selected session
+   pin or unpin within group / mark or unmark request
    clear all other sessions
    focus or unfocus host
    ignore or stop ignoring host
@@ -380,6 +390,8 @@ User double clicks a token in the JSON Text view
 
 ### 4.8 当前实现说明
 
+- 「清除其他会话」会检查目标是否仍在活动容器中。临时行不可用，目标消失时菜单关闭。保留已抓包会话时由后端在锁内复核目标，保留仅存在于前端的 HAR 会话时用 `delete_sessions` 提交操作时已有的其他会话 ID，排除临时行。
+- `statusCode=0` 且无 `failure` 的可见请求行在两分钟后显示等待提示。计时只更新悬浮文案，不修改摘要、停用详情查询或影响长流检视。收到带 `failure` 的零状态码终态时也会刷新已打开的详情。
 - Inspector Response Overview 的「时序」分组顶部内嵌 `WaterfallChart` 组件：一条 10px 高的细条水平堆叠图（连接等待 / dns / connect / tls / request_send / waiting / response_read），阶段使用低饱和主题色区分、Tooltip 显示「阶段 · 耗时 · 占比」。总耗时不再悬浮在条尾，而是显示在该分组标题的数值列（与其它字段共用键值网格）。每个阶段在下方字段行行首对应一个同色圆点，悬停该行会高亮对应阶段、其余阶段降透明度（行内联动，无需独立图例）。阶段字段行的排列顺序与时间轴一致，文案与字段行复用同一套 `inspector.request.overview.fields.*`。未采集到、以及耗时为 0 ms 的阶段都不绘制色块（0 ms 阶段若绘制会因 2px 最小宽度被误读成「花掉了时间」），仅在字段行给出取值。WaterfallChart 根据 `timingSource` 自动调整展示粒度：`"proxy"` 显示已采集的连接/等待/响应阶段，`"compose"` 仅显示已采集的阶段，`"har-import"` 取决于导入数据。
 - 「时序」分组的连接类阶段（DNS / Connect / TLS Handshake）使用三态取值，避免同一件事出现三种说法：新建连接 → 实测毫秒；`connectionReused` 为 `true`（复用连接池连接）→「复用连接」，此时 DNS/Connect 不再显示 0 ms、TLS 不再显示缺数据；未观测到出网连接（mock / Map Local / script 合成响应、Compose）或字段缺省 → `N/A`。纯 HTTP 会话的 TLS 行始终为 `N/A`。`Request`（请求发送耗时）、`Request End Time`、`Request Speed` 三行仅在 `timing.requestSendMs` 有值时渲染——代理捕获会话无法观测「请求写完」边界，这三行此前对每条代理会话都恒显示 `Unavailable`。
 - 「时序」分组在 `timing.connectionWaitMs > 0` 时增加一行「连接等待」，排在 DNS 之前（时间轴顺序：先等连接就绪，才轮到自己拨号或直接复用），色带同步多一段同色块。这段等待来自连接池（等另一条同主机请求的在途拨号完成，或等 h1 连接释放），并发冷连接时可达数百毫秒；它不属于本请求的 DNS/连接/TLS（本请求没有拨号，那三行只显示「复用连接」），也不属于 `Latency`，此前完全没有表达，导致「总时长 > 各阶段之和」。稳态下该值为 0，行与色块都不出现，界面不变。
@@ -400,6 +412,8 @@ User double clicks a token in the JSON Text view
 - `Breakpoints...` 与 `Map Rules...` 当前都跳转到 `/rules`，尚未做规则页 tab 深链。
 - 复制请求、复制响应、保存响应、Compose、Repeat 会在需要时按需调用 `get_session_detail`。
 - `Cmd+F / Ctrl+F` 会把搜索焦点交给当前激活的 Inspector 面板。
+- Protobuf / gRPC 会话的请求区与响应区各增加 **Protobuf** 标签页（仅 `isProtobufSession` 为真时显示），原有 Raw / Trailers 等标签保持；面板与描述符管理对话框详见 §4.11。
+- 离线 Protobuf 解码查询只在会话存在权威完成记录时发起；已打开的 Inspector 在收到 `session-completed`（包括 HTTP 状态码 `0` 的已落库终态失败、重试提交成功）后刷新。普通 `session-upsert` 仅更新摘要/详情，不启用离线 Protobuf 查询；没有完成记录时不发起离线解码请求。进行中的 gRPC / gRPC-Web 另有独立的只读实时快照轮询与单帧显式预览（§4.11），不写入类型绑定，也不构成离线字段证据。
 
 ### 4.9 后续扩展位
 
@@ -468,15 +482,125 @@ UI 布局：
 
 **虚拟滚动（M1）：** WS Messages 消息列表使用 `@tanstack/react-virtual` 渲染，常量 `MESSAGE_ROW_HEIGHT = 42`，`MESSAGE_ROW_OVERSCAN = 8`。即使消息量达到上千条，滚动仍保持流畅。
 
+先订阅实时帧再查询历史，合并后按 ID 去重。面板保留最多 10,000 帧，估算载荷最多 64 MiB。连接状态独立订阅，实时状态优先于迟到的查询结果。状态未知或关闭时仍可查看历史，禁用发送和重放。
+
 **WS 重组截断标记（P2 4.1-7）：** 分片消息重组超过 20 MiB 捕获上限时，捕获负载仅为原始消息的精确前缀，`WsMessage.truncated` 置为 `true`；列表行显示 warning Chip「已截断」，详情视图顶部显示 Alert 提示。该标志经持久化（`ws_messages.truncated` 列）与实时 `ws-message` 事件全链路贯通，旧数据库通过迁移补列。
 
 **Body 截断提示（M1）：** 当请求/响应 Body 在 20MB 处被截断时，Inspector 各面板会显示 MUI Alert 警告，提示用户 Body 已被截断。该提示文案通过 i18n 系统维护（`en.ts` / `zh-CN.ts`）。
 
+### 4.11 Protobuf / gRPC Inspector 面板 — `已实现`
+
+仅对 Protobuf / gRPC / gRPC-Web 会话（`isProtobufSession`，依据 protocol / applicationProtocol、响应与请求 Content-Type 或 MIME）在请求区与响应区各增加一个 **Protobuf** 标签页；普通 JSON / 文本 / WebSocket 会话不显示该标签页。入口只挂在 Inspector，不新增一级导航。
+
+范围：分两条互不混淆的路径。**离线解码**只对**已落库完成**的会话执行（完成判定只认 `session_completions` 完成记录，不看 `finishedAt`），支持原始 Protobuf、native gRPC 与 gRPC-Web 多帧；需要会话级确认，候选预览显式标注。**实时时间线**只对进行中的 native gRPC / gRPC-Web 会话在桌面本地显示代理实际转发的完整到达帧（最多 256 帧 / 1 MiB、单帧 256 KiB、32 个活动会话），可筛选/暂停/单帧 Hex 与显式未确认预览，不持久化、不进入 MCP / AI / HAR / 导出，不提供双向流注入、字段改写或 headless 字段解码。描述符集除二进制 `.pb` / `.protoset` 外，可在描述符管理对话框或 Compose gRPC 模式选择本地根 `.proto` 文件由内置 `protox` 编译（imports 仅限根文件目录内，内置 well-known 类型，单文件 1 MiB / 合计 8 MiB / 最多 256 文件 / 输出 4 MiB；失败不落库，不保存源码，不支持反射、编辑/同步或自定义 include 根）。
+
+低保真线框：
+
+```text
+┌─ Request / Response Inspector ───────────────────────────────────────────────┐
+│ [Overview] [Headers] [Protobuf] [Raw] ...                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Protobuf 解码                          [管理描述符集并确认类型 / 管理描述符集] │
+│ [已确认类型] 或 [未确认（仅供查看） + 说明]                                   │
+│ resolution · descriptor name · sha256 摘要 · messageType · service/method     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 响应 gRPC 状态 Alert（仅 response）：ok / error(code,name,message,source) /    │
+│ absent / invalid / conflicting                                                │
+│ [部分结果] 正文覆盖不完整原因 · [正文内容不可用] · [未发送正文内容。]           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ┌ Frame #0  data  offset=0  length=128  compressed=false ──────────────────┐ │
+│ │ decoded JSON tree（折叠 / 搜索）或 error: code / message / offset        │ │
+│ │ [显示十六进制预览]  仅本地显示原始字节前 1 KiB。 / 已在 1 KiB 处截断        │ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+│ ┌ Frame #1  trailer  offset=128  length=12 ─ 占位：decoded=null ───────────┐ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+进行中的 gRPC / gRPC-Web 会话（同一 Protobuf 标签页，未完成时显示）：
+
+```text
+┌─ Protobuf ──────────────────────────────────────────────────────────────────┐
+│ Protobuf 解码                                           [管理描述符集]       │
+│ [实时 gRPC] [全部 N] [请求 n] [响应 n]                    [暂停视图]          │
+│ 缓冲区淘汰 / 问题提示（httpEncoding、invalidBase64、invalidFrame、...）       │
+├───────────────────────────────┬─────────────────────────────────────────────┤
+│ #1 ↑ 请求 +12 ms  8 B  data   │ #2 · 响应 · index · offset · length · 压缩   │
+│ #2 ↓ 响应 +51 ms  16 B data   │ [描述符集：按 RPC 路径匹配 ▼] [预览未确认候选] │
+│ ...（虚拟列表 max-height）     │ 未确认（仅供查看）警告 · 解码 JSON / 错误码     │
+│                               │ Hex 载荷前 1 KiB（本地，可能含敏感数据）        │
+└───────────────────────────────┴─────────────────────────────────────────────┘
+```
+
+组件树与文件映射：
+
+| 文件 | 职责 |
+|------|------|
+| `features/sessions/components/SessionInspectorRequestPane.tsx` / `SessionInspectorResponsePane.tsx` | 仅对 Protobuf 会话追加 `protobuf` 标签；传递会话、方向、查询与确认状态，保留已有标签与搜索行为 |
+| `features/sessions/components/SessionInspectorProtobufPane.tsx` | 展示 resolution / selection、描述符摘要、确认入口、候选警示、帧列表、gRPC 状态 Alert、bodyAvailability / bodyCoverage / partial 与加载 / 错误状态；打开描述符管理对话框 |
+| `features/sessions/components/LiveGrpcTimeline.tsx`、`LiveGrpcFrameDetails.tsx` | 进行中 gRPC 的实时时间线：两方向合并帧列表与虚拟窗口、全部/请求/响应筛选、自动跟随、暂停/恢复（冻结快照）、点选暂停并显示帧详情；帧详情展示本地 Hex 前 1 KiB、描述符下拉与显式候选预览、过期/不可用问题提示 |
+| `features/sessions/components/ProtobufFrameCard.tsx` | 帧卡片：`index` / `kind` / `offset` / `length` / `compressed`、解码 JSON 复用 `SessionInspectorJsonTree`、失败帧 `error` 占位、可折叠的本地 Hex 预览（前 1 KiB、截断标记） |
+| `features/sessions/components/ProtobufDescriptorManagerDialog.tsx` | 描述符集列表、**导入描述符集**（`.pb` / `.protoset`）/ **导入 .proto 源码** / 重复导入提示 / `PROTOBUF_PROTO_COMPILE_FAILED`、`PROTOBUF_PROTO_SOURCE_INVALID` 错误提示、删除二次确认、加载消息类型（上限提示）、当前会话方向绑定与 `确认用于此会话` / `移除绑定` |
+| `features/sessions/session-inspector.helpers.ts` | `RequestInspectorTab` / `ResponseInspectorTab` 增加 `"protobuf"` 及标签可见性纯函数 |
+| `hooks/protobuf/session-completion.store.ts`、`use-session-completion.ts` | 权威完成状态仓库：历史初始化与 `session-completed` 更新合并，`sequence` 单调、同会话保留最新；提供 `useSessionCompletion(sessionId)` / 版本 selector，测试可重置 |
+| `hooks/protobuf/protobuf-version.store.ts`、`protobuf-query-keys.ts`、`use-protobuf-queries.ts`、`protobuf-helpers.ts` | 描述符 / 绑定查询与失效版本；解码查询键覆盖全部输入与完成版本；`useLiveGrpcFrames(sessionId, paused)` 仅在未暂停时约每 350ms 轮询 `list_live_grpc_frames`（失败停止，gcTime=0，不后台轮询），`useLiveGrpcFrame(input)` 按完整输入与描述符版本缓存且不轮询；导入、删除、确认、移除后的失效与候选切换隔离（共享层，供 Inspector、Compare 与 HAR 导出复用，避免跨 feature 引用） |
+| `services/commands/protobuf.ts`、`services/commands/index.ts` | 命令客户端：`listProtobufDescriptorSets`、`importProtobufDescriptorSet` / `importProtobufProtoFile`（取消返回 `null`）、`deleteProtobufDescriptorSet`、`listProtobufMessageTypes`、`listProtobufSessionBindings`、`confirmProtobufSessionBinding`、`deleteProtobufSessionBinding`、`decodeSessionProtobuf`、`listLiveGrpcFrames`、`getLiveGrpcFrame`、`listSessionCompletionRecords`；统一 parser 与 `coerceAppError`。实时命令只在桌面运行时可用，读取载荷失败不回显原始 Hex；`parseLiveGrpcSnapshot` / `parseLiveGrpcFrameDetail` 严格校验计数、淘汰序号与 1 KiB Hex 上限 |
+| `services/events/index.ts`、`features/sessions/use-session-events.ts` | `onSessionCompleted` 订阅 `session-completed`；parser 失败记日志且不调用回调；与完成状态仓库和查询失效联动 |
+
+状态模型：
+
+```ts
+interface ProtobufInspectorState {
+  // 完成信号：只来自已提交的完成记录 / 实时 session-completed，不来自 finishedAt 或 statusCode 推断
+  completionBySessionId: Map<string, { sessionId: string; sequence: number }>;
+  // 查询键包含全部输入与版本；不同参数 / 候选使用不同键
+  decodeQueryKey: [
+    "protobuf-decode",
+    sessionId, part, descriptorSetId?, messageType?, allowUnconfirmedPreview,
+    bindingVersion, descriptorsVersion, completionVersion,
+  ];
+  // 主查询：仅 completed &&（已确认绑定 或 用户显式点击候选预览 allowUnconfirmedPreview=true）
+  // 未确认绑定时不自动发起预览请求；裸 Protobuf 在选择并确认前不查询
+  selectedFrameIndex: number | null;
+  hexPreviewOpen: Record<number, boolean>;
+  managerOpen: boolean;
+  // 仅进行中 gRPC 实时时间线（组件本地状态，不属于离线解码查询）
+  liveDirection: "all" | "request" | "response";
+  liveFrozenSnapshot: LiveGrpcSnapshot | undefined; // 暂停/点选时冻结
+  liveSelectedSequence: number | undefined;
+  livePreviewRequested: boolean;             // 默认 false，只取 Hex
+  liveDescriptorId: string;                  // "" = 按 RPC 路径自动匹配
+}
+```
+
+查询与事件流：
+
+1. 应用启动订阅 `session-completed`；历史会话首次加载调用 `list_session_completion_records` 初始化同一完成状态仓库（旧库无完成记录时为空，不报错）。
+2. 打开 Protobuf 标签页：加载描述符列表与当前会话绑定；只有 `useSessionCompletion(sessionId)` 为真且（存在已确认绑定或用户选择预览）时才请求 `decode_session_protobuf`。
+3. 实时 `session-completed` 到达 → 更新完成仓库并递增完成版本 → 同 ID 已打开面板的解码查询启用 / 刷新（包括 `statusCode=0` 的已落库终态失败）；普通 `session-upsert`、详情缓存更新或非持久化更新不触发。
+4. 同批写入中单条落库失败时后端不发该会话信号（同批其他成功会话正常）；重试提交成功后收到信号并刷新。切换会话后旧查询缓存按 key 隔离。
+5. 用户切换候选或快速更换消息类型时，每个参数组合有独立查询键与请求令牌；只接受当前键的结果，乱序响应不渲染到当前候选。
+6. 描述符管理对话框：导入成功后刷新列表（重复导入显示提示）；删除确认后刷新列表与绑定；确认 / 移除当前方向绑定后提升绑定与描述符版本，使解码查询按新绑定刷新或失效。
+7. 解码错误以结构化错误展示（例如缺描述符、类型歧义、未完成、`HTTP_LAYER_UNRESOLVED`、`BODY_TOO_LARGE`、`PROTOBUF_DECODE_LIMIT`），不用空 JSON 冒充结果。
+8. 进行中的 gRPC / gRPC-Web：面板挂载 `LiveGrpcTimeline`，约每 350ms 轮询实时快照；`null` 时显示无可用实时流，错误显示 retry 并停止定时轮询。无新帧时仍允许暂停；暂停后不再轮询 React Query，其他面板对同一快照的查询不受影响（本地冻结副本优先）。点选帧时冻结当前快照并按 `sequence` 读取单帧 Hex（默认不发解码预览）；只有用户点击候选预览才带 `allowUnconfirmedPreview=true` 和所选描述符重新查询。帧被淘汰后返回 `null` 显示过期提示，不显示为空载荷。会话 `session-completed` 到达后此视图卸载，切到上述离线解码流程。
+
+界面状态规则：
+
+- **未确认候选预览**必须显著标注 `未确认（仅供查看）` 及说明；不显示“已确认”。候选预览不改变绑定状态，不进入 Compare / 字段搜索 / HAR 扩展 / MCP。
+- **裸 Protobuf**：只提供显式类型选择入口，提示“裸 Protobuf 不会自动猜测类型，请选择并确认该会话的消息类型。”，不自动解码。
+- **未完成**：进行中的 gRPC / gRPC-Web 显示实时时间线，不发起离线解码；未完成的裸 Protobuf 仍显示“该会话尚未完成，终态数据落库后才能解码。”，且不轮询实时源。实时视图始终突出“实时 gRPC / 视图已暂停”和帧方向；帧详情始终带“未确认（仅供查看）”警示，不能出现“已确认”或“RPC 成功”。实时问题以警告列出（每方向去重），淘汰帧显示 `droppedCount`，不可用帧不能当空帧。实时 Hex 仅本地显示，最多 1 KiB，可能含敏感数据；实时状态不进入离线覆盖率 / 终止提示。
+- **帧稳定结构**：`frames[]` 下标等于协议帧 `index`；trailer 帧和失败帧占位不重排；失败帧显示 `index`、offset、`error.code` / `message`。
+- **Hex 预览**：仅桌面本地，读取帧原始载荷前 1 KiB 并显示截断标记；不进入 MCP、AI 载荷或导出。若无法取得原始帧载荷则不显示伪造的 Hex。
+- **gRPC 状态 Alert**：`ok` 显示成功；`error` 显示 `grpc-status` 代码、名称、消息与来源；`absent` 显示状态未知；`invalid` / `conflicting` 明确提示不能视为成功；`trust != "valid"` 一律不显示成功（包括 code 为 0 的 invalid / conflicting）。`notApplicable` 对请求与裸 Protobuf 不视为错误、不置 `partial`。
+- **部分 / 不可用**：`bodyCoverage.complete=false` 显示 `部分结果` 徽标、原因与“不能据此断言字段不存在”；`bodyUnavailable` 显示“正文内容不可用”及原因，不显示空 JSON 或零字段完整；只有 `provablyEmpty` 才显示“未发送正文内容。”。响应已有 Trailers 标签保持原始尾部字段展示，与 Protobuf 标签并存。
+
 ## 5. Compose Page — `已实现`
+
+gRPC 模式的 `GrpcComposeWorkspace` 在客户端流或双向流消息框留空时省略 `initialMessageJson`。用户仍可随后发送、半关闭或取消。
 
 ### 5.1 页面目标
 
-提供主动构造请求、发送请求、查看响应的完整工作台。
+提供主动构造请求、发送请求、查看响应的完整工作台；顶部协议切换支持 **HTTP** 与 **gRPC**，gRPC 模式可直连发送一元、服务端流、客户端流与双向流 RPC。
 
 ### 5.2 低保真线框
 
@@ -497,11 +621,30 @@ UI 布局：
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
+```text
+[Compose Page — gRPC mode]
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ [HTTP | gRPC]                                                                │
+├──────────────────────────────────┬───────────────────────────────────────────┤
+│ gRPC 请求                         │ gRPC 响应                                 │
+│ [环境▼] [导入描述符集] [导入 .proto 源码] │ path · counts                         │
+│ 描述符集 [echo ▼]  RPC 方法 [Chat ▼]│ [finished Alert: OK/NOT_FOUND/CANCELLED] │
+│ [双向流] inputType → outputType     │ Response headers (name: value)            │
+│ 服务器地址 [https://localhost:50051]│ ← Request / → Response 消息卡片           │
+│ 元数据：EditableKeyValueTable        │   方向 · index · +ms · bytes · JSON       │
+│ 消息（Protobuf JSON）多行编辑器       │ Trailers (name: value)                    │
+│ [发起调用] [发送消息] [结束请求发送]   │ 省略事件计数 / 空态 / 解码错误            │
+│ [取消调用] · 本地直连不进入抓包提示     │                                           │
+└──────────────────────────────────┴───────────────────────────────────────────┘
+```
+
 ### 5.3 实际 React 组件树
 
 ```text
 ComposePage
 ├─ PageHeader (title + description)
+├─ ProtocolToggleButtonGroup（HTTP | gRPC；切换时按条件卸载 HTTP 区或 gRPC 工作区）
+├─ HTTP 分支（协议为 http）
 ├─ Toolbar（统一 36px 高控件的单行工具栏，窄窗口下 URL/环境选择器可收缩，避免溢出重叠）
 │  ├─ MethodSelect (GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)
 │  ├─ UrlInput (OutlinedInput, Enter 键触发发送)
@@ -520,6 +663,12 @@ ComposePage
 │  └─ SectionCard "Response Preview"
 │     ├─ InspectorSummaryBar (复用 Sessions Inspector 组件)
 │     └─ Tabs 复用 Sessions Inspector 的响应标签集合（Overview / Headers / Body / Timing 等）
+└─ gRPC 分支（协议为 grpc）
+   └─ GrpcComposeWorkspace（左右分栏；环境选择器由 ComposePage 传入）
+      ├─ 描述符集 / RPC 方法 Select、streaming 类型 Chip、导入描述符集（.pb/.protoset）与导入 .proto 源码按钮
+      ├─ 服务器 origin、metadata（EditableKeyValueTable）、消息 JSON（monospace multiline）
+      ├─ 发起调用 / 发送消息 / 结束请求发送 / 取消调用
+      └─ 响应头、请求/响应消息卡片、Trailers、finished Alert、事件省略提示
 ```
 
 ### 5.4 实现文件映射
@@ -534,6 +683,8 @@ ComposePage
 | `features/compose/components/ComposeRequestSection.tsx` | 请求构造区（含 body 类型切换） |
 | `features/compose/components/ComposeResponseSection.tsx` | 响应预览区（复用 Inspector） |
 | `features/compose/components/EditableKeyValueTable.tsx` | 可编辑键值对组件（Headers/Query/form-data 共用） |
+| `features/compose/components/GrpcComposeWorkspace.tsx` | gRPC 模式的描述符/方法选择、metadata/JSON 编辑、调用控制、逐条消息与最终状态展示 |
+| `features/compose/grpc-client-call.ts`、`use-grpc-client-call.ts` | gRPC 调用视图 reducer（按 sequence 排序/去重、最多 1024 条事件，消息历史预算 16 MiB，保留最新消息、requestOpen/ended、headers/trailers）与事件订阅/命令流程 hook；缓冲 `start` 返回前的事件，卸载时取消准备中和活动调用 |
 
 ### 5.5 页面状态模型
 
@@ -559,6 +710,23 @@ type ComposeEditorState = {
 // mutation.data → SessionDetail（直接复用 Inspector 组件渲染）
 // mutation.isPending → 加载状态
 // mutation.isError → 错误提示
+
+// GrpcComposeWorkspace 本地状态 + use-grpc-client-call.ts
+type GrpcClientCallView = {
+  callId: string;
+  started: GrpcClientStarted;   // 含 inputType/outputType/clientStreaming/serverStreaming
+  events: GrpcClientEvent[];    // 按 sequence 升序、最多 1024 条
+  retainedMessageBytes: number;
+  droppedThroughSequence: number;
+  requestCount: number;
+  responseCount: number;
+  responseHeaders: Extract<GrpcClientEvent, { kind: "responseHeaders" }> | undefined;
+  finished: Extract<GrpcClientEvent, { kind: "finished" }> | undefined;
+  droppedEvents: number;
+  lastSequence: number;
+  requestOpen: boolean;         // 非 client-streaming 初始为 false；Finished 后强制 false
+  ended: boolean;
+};
 ```
 
 ### 5.6 页面事件流
@@ -583,6 +751,13 @@ Sessions Inspector 选中会话 → 点击 "Repeat" 按钮
 -> 发送与 cURL 导出共用 encodeComposedRequest：内联替换 {{var}}，编辑器保留模板原文
 -> multipart 编辑器下半区附件行；附件只存文件名、大小和后端短生命周期 token（D1），发送时 Rust 重新校验路径并构建字节，
    支持 multipartEntries -> send_direct_request_bytes
+
+gRPC 流程：
+顶部切到 gRPC → 挂载 GrpcComposeWorkspace → onGrpcClientEvent 监听全局 grpc-client-event
+→ 选择描述符方法并填 URL/metadata/Protobuf JSON → start_grpc_client_call（直连 h2，不写库）
+→ 事件按 callId 过滤、按 sequence 合并；初始 requestMessage 若早于 start 返回则暂存在 pending 队列
+→ unary/server-stream 自动半关闭；client-stream/bidi 可 send_grpc_client_message、half_close_grpc_client_call
+→ cancel_grpc_client_call 或组件卸载取消活动调用；finished 后展示 grpc-status/本地 errorCode 并停止按钮
 ```
 
 ## 6. Rules Page — `规则中心首版已实现`
@@ -1001,6 +1176,8 @@ User wants to inspect impact
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Scope: [Selected Session] [Filtered Sessions] [All Sessions]                │
 │ Format: [Session Snapshot] [HAR] [cURL]                                     │
+│ [ ] Include decoded Protobuf results (default off)                          │
+│     └ warning shown when on: exported file may contain sensitive content    │
 │ Summary: Ready to export N sessions as ...                                  │
 │ Feedback / Error                                                            │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -1013,16 +1190,22 @@ User wants to inspect impact
 | 文件 | 职责 |
 |------|------|
 | `pages/sessions/index.tsx` | 在 Sessions 页头部提供导出入口，并挂载导出对话框 |
-| `features/sessions/components/SessionExportDialog.tsx` | 范围选择、格式选择、导出反馈 |
-| `features/sessions/session-export.helpers.ts` | 生成会话快照 JSON、HAR、cURL bundle |
+| `features/sessions/components/SessionExportDialog.tsx` | 范围选择、格式选择、导出反馈；**包含解码后的 Protobuf 结果**开关默认关闭，开启时显示敏感内容警告，并把 `decodeSessionProtobuf` 作为批量解码器传入 helper |
+| `features/sessions/session-export.helpers.ts` | 生成会话快照 JSON、HAR、cURL bundle；显式开启且存在已确认绑定结果时写入 `_aiproxy.protobuf` 扩展（快照为 `protobuf` 字段），原始 `postData` / `content` 不变；未确认 / 解码失败只写错误占位；批量解码受并发与预算约束，部分结果带 `partial` / `bodyCoverage` / `termination` |
 
 ### 6.7.4 页面事件流
+
+桌面 HAR 使用 `services/commands/files.ts` 的分块写入流程。每次打开导出任务都分配独立的取消信号。取消、关闭、卸载均中止未提交的任务并丢弃临时文件，旧任务结束时不会关闭新对话框。最终提交时显示“正在保存…”，此时不可再取消。
 
 ```text
 User clicks Export in Sessions header
 -> dialog opens
 -> user chooses scope: selected / filtered / all
 -> user chooses format: snapshot / HAR / cURL
+-> optional (snapshot/HAR): user explicitly enables "Include decoded Protobuf results"
+   -> only completed sessions with confirmed bindings are batch-decoded (bounded concurrency / budget / cancel)
+   -> results are attached to `_aiproxy.protobuf` (HAR) or `protobuf` (snapshot) using the default typed projection
+   -> failed/over-limit parts carry error placeholders / partial + coverage + termination; original bodies stay unchanged
 -> selected scope sessions are resolved into details
 -> snapshot or HAR downloads as a file
 -> cURL copies to clipboard as a bundle of commands
@@ -1047,28 +1230,28 @@ User clicks Export in Sessions header
 │ └───────────────────────────────┘ └────────────────────────────────────────┘ │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ (本机抓包面板，默认)                                                          │
-│ [Certificate Status Card]                                                   │
-│ Root Certificate: Present / Missing                                         │
-│ Trusted: Yes / No                                                           │
-│ Fingerprint: ...                                                            │
-│ (Generate) (Install Certificate) (Refresh Status) (Remove Certificate)      │
+│ [Step 1 Certificate Status Card]                                             │
+│ [生成证书 已完成] [信任证书 已完成] [就绪 HTTPS 解密可用]                      │
+│ [安装证书] [重新生成根证书] [刷新状态] [移除证书]                              │
+│ 平台 / 指纹（可复制） / 证书路径（可复制）                                     │
 │ ── Remove Confirm Dialog；结果 Alert（success / partial+手动命令 / error）    │
 │ [MobileCaptureCallout]（证书已信任后）还要抓手机或模拟器？ [配置手机抓包 →]     │
-│ [Installation Guide]                                                        │
-│ Windows Steps | macOS Steps | Linux Steps（Linux 含 Debian 与 Fedora 两套）   │
+│ [Step 2 Install & Trust Guide]                                              │
+│ 当前平台（Windows / macOS / Linux）+ 步骤；其他平台可展开                      │
+│ [Diagnostics]（按需检查证书、adb、hdc 与模拟器环境）                           │
 │ [Risk / FAQ]（MITM 设计说明 / 如何恢复 / 证书锁定）                           │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 (手机抓包面板，?tab=mobile)
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ [Mobile Setup Card]                                                         │
-│ Local IP: [192.168.x.x ▾]     Proxy Port: 8888   （多地址时下拉可切换）        │
-│ Wi-Fi Proxy: 192.168.x.x:8888                                              │
-│ ┌──────────────────┐  Cert URL: http://192.168.x.x:8888/aiproxy-ca.crt     │
-│ │   [QR Code]      │  (Copy Proxy Address)                                 │
-│ └──────────────────┘                                                        │
-│ [Verify Phone Traffic Card]（基线快照 + 实时检测新会话）                      │
-│ iOS Guide | Android Guide | HarmonyOS Guide                                 │
+│ [Step 1: Connect Proxy]              [Step 2: Install Root Certificate]      │
+│ Wi-Fi Proxy: 192.168.x.x:8888 [Copy] [QR Code]  Cert URL [Copy]              │
+│ Local IP: [192.168.x.x ▾]  Port: 8888                                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ [Step 3: Finish Setup for Device]     [Step 4: Verify Traffic Capture]       │
+│ iOS | Android | HarmonyOS tabs        Baseline snapshot + live new sessions  │
+│ ┌ Desktop quick actions (active OS)                                        │
+│ ├ Manual setup steps (active OS)                                           │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -1080,26 +1263,28 @@ CertificatesPage
 │  ├─ 本机抓包卡片（ComputerRounded + 说明 + 证书状态 Chip + 选中勾）
 │  └─ 手机抓包卡片（PhoneIphoneRounded + 说明 + 选中勾）
 ├─ 本机抓包面板（role=tabpanel，默认）
-│  ├─ DesktopCertificateTab（status card + generate/install/refresh/remove）
-│  │  ├─ DiagnosticsCard
+│  ├─ DesktopCertificateTab（Step 1 状态卡 + generate/install/refresh/remove）
+│  │  ├─ 进度概览三格（生成证书 / 信任证书 / 就绪）
+│  │  ├─ 证书详情（平台 / 指纹复制 / 证书路径复制）
 │  │  ├─ ConfirmDialog（移除确认，不可逆 → 不提供「不再确认」）
 │  │  └─ RemoveFeedbackAlert（success / partial+manualCommands / error）
 │  ├─ MobileCaptureCallout（status.trusted 后出现；点击写入 ?tab=mobile）
-│  ├─ PlatformTrustGuide（当前平台步骤 + 展开“其他平台”）
+│  ├─ PlatformTrustGuide（Step 2；当前平台步骤 + 展开“其他平台”）
+│  ├─ DiagnosticsCard（按需运行，位于安装指南之后）
 │  └─ CertificateRiskNotes
 ├─ 手机抓包面板（role=tabpanel，?tab=mobile）
 │  └─ MobileSetupTab
-│     ├─ IosQuickActionsPanel
-│     ├─ AndroidQuickActionsPanel
-│     ├─ HarmonyQuickActionsPanel
-│     ├─ NetworkInfoPanel（Local IP 行内 Select，多地址时可切换）
-│     ├─ QrCodePanel
-│     ├─ MobileTrafficCheckCard（验证手机流量闭环）
-│     └─ MobileDeviceGuide
+│     ├─ Step 1 NetworkInfoPanel（连接代理；Wi-Fi 代理地址主操作 + 复制）
+│     ├─ Step 2 QrCodePanel（安装证书；扫码 + 证书地址复制）
+│     ├─ Step 3 MobilePlatformSetupCard（单一平台工作区）
+│     │  ├─ iOS / Android / HarmonyOS 平台 Tabs（与下方内容联动）
+│     │  ├─ 当前平台 QuickActionsPanel（embedded 模式，不嵌套卡片）
+│     │  └─ 当前平台手动配置步骤
+│     └─ Step 4 MobileTrafficCheckCard（验证抓包链路）
 └─ BottomStatusStrip
 ```
 
-> 抓包对象是页面级一级选择，不再使用小号文字标签页：选中卡片同时具备 `primary.main` 描边、浅色底与勾选图标；切换用 `replace` 写回 URL（手机为 `?tab=mobile`，本机省略 `tab`）并清除 `?panel=`。`?tab=mobile&panel=ios|android|harmony` 深链保持可用，用户切换后清除 `panel`。本机证书已信任时，本机面板显示 `MobileCaptureCallout` 引导到手机抓包。
+> 抓包对象是页面级一级选择，不再使用小号文字标签页：选中卡片同时具备 `primary.main` 描边、浅色底与勾选图标；切换用 `replace` 写回 URL（手机为 `?tab=mobile`，本机省略 `tab`）并清除 `?panel=`。`?tab=mobile&panel=ios|android|harmony` 深链保持可用：进入手机面板时选中对应平台并滚动到统一的平台配置卡，用户切换平台后清除 `panel`；未指定 `panel` 时默认选中 Android。本机证书已信任时，本机面板显示 `MobileCaptureCallout` 引导到手机抓包。
 
 > 移动端设备扫描（`IosQuickActionsPanel` / `AndroidQuickActionsPanel` / `HarmonyQuickActionsPanel`）为**静默自动探测**：进入面板时立即自动发起设备/模拟器查询。各面板用 `userRefreshed` 标志区分「自动/后台探测」与「用户主动刷新」：探测失败（未安装对应工具链 Xcode simctl / adb / hdc 等）时**静默降级**——只显示中性「点击刷新设备」提示，不弹红色「设备检测失败」，避免打扰未安装工具链或无该平台抓包需求（如纯网页抓包）的用户；只有用户主动点击「刷新」后查询仍失败，才在面板内显示错误。
 
@@ -1237,9 +1422,9 @@ type SettingsPageState = {
 
 ```text
 AgentAccessSection
-├─ StatusCard
-│  ├─ Enable Switch + one-line service summary
-│  ├─ CapabilitySummary (current saved read / control capabilities)
+├─ Step 1 StatusCard
+│  ├─ Enable Switch + status label + one-line service summary + version chip
+│  ├─ CapabilitySummary (preset chip + read / control / temporary-access tiles)
 │  ├─ UnsavedChangesAlert (change count + high-risk count / Review / Discard / Save)
 │  └─ Diagnostics (collapsed)
 │     ├─ PathValue x5 (sidecar / headless CLI / data directory / config / audit; single-line + tooltip + copy, headless CLI hidden when unavailable)
@@ -1247,8 +1432,11 @@ AgentAccessSection
 │     ├─ Diagnostic hint (diagnose_ai_proxy_issue)
 │     ├─ Verify connection
 │     └─ CheckList (sidecar / doctor / database / schema / enabled / body / handshake / tools / sessions / clients / controlChannel / controlPermissions)
-├─ ClientList
+├─ Step 2 ClientList
+│  ├─ BatchUpdateButton（存在“需更新”客户端时显示“一键更新 (N)”）
+│  ├─ BatchDisconnectButton（存在已配置或已安装 Skill 的客户端时显示“一键断开 (N)”）
 │  ├─ DataFlowNotice
+│  ├─ BatchUpdateResult / BatchDisconnectResult（逐客户端结果）
 │  ├─ BodyDisabledNotice (已连接且 readBodies 关闭时)
 │  ├─ AgentClientRow Codex
 │  ├─ AgentClientRow Claude Code
@@ -1257,10 +1445,10 @@ AgentAccessSection
 │  └─ AgentClientRow DeepSeek Harness
 │     ├─ primary Connect / Update / Reconnect
 │     └─ overflow menu (config only / Skill only / manual setup / disconnect)
-├─ PermissionsCard
+├─ Step 3 PermissionsCard（权限设置）
 │  ├─ Permission preset select (readOnly / fullControl / custom)
-│  ├─ Batch grant action + confirmation list
 │  ├─ Permission matrix (collapsed by default)
+│  │  ├─ Batch grant action + confirmation list（展开后显示）
 │  │  ├─ Read data (metadata / bodies / WebSocket)
 │  │  ├─ Control the desktop (capture / system proxy / certificate)
 │  │  ├─ Dangerous operations (delete sessions)
@@ -1313,7 +1501,9 @@ AppShell
 8. 客户端状态基于“aiproxy 条目是否存在 + Skill 内容是否为当前版本”，不使用“配置文件是否存在”判断；状态文案为 `已配置` / `需更新` / `未配置`。手动配置区展示已安装 Skill 版本与内置版本。桌面端启动时自动升级带 AIProxy 管理标记的 Skill，缺失文件不创建、自定义 Skill 不覆盖、安装版本高于内置版本时不降级；升级后由客户端重新加载或重启读取。
 9. 断开连接需二次确认：说明将移除的配置路径、将删除的受管 Skill 路径与备份行为；自定义 Skill 保留并提示。移除后状态回到 `未配置`。
 10. 客户端列表顶部固定展示数据流向说明：AIProxy 不上传抓包，但 Agent 读取后会把内容发送给对应模型服务商；读取默认保守，控制权限默认关闭。已连接且 Body 关闭时追加 `BodyDisabledNotice`，说明 Agent 无法分析响应体。
-11. 权限矩阵默认折叠，首屏只展示能力摘要和“查看权限分组”。展开后仅渲染本版可用能力，并按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组显示风险标签与“已启用/可用总数”。`manageThrottling` 位于控制桌面分组，默认禁止，可通过弱网、限速、丢包等设置关键词定位。`sendRequests` 明确说明会发出真实外部请求，`composeRequests` 明确说明会构造请求并经本地代理发送、可访问任意主机，二者独立授权；`manageRules` 明确说明只创建内存临时规则但仍会影响经过代理的匹配流量；`manageUserAutomation` 使用 error 色并说明可修改用户资源；`manageProxiedVerification` 说明会通过本地代理发出受控请求。预留能力 `exportSnapshots`、`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不渲染选择器，也不出现在设置搜索中。开启高风险能力的询问或始终允许状态都必须二次确认；删除类操作、撤销证书信任、非幂等重放、用户资源修改/删除和规则提升仍由 Agent Skill 要求当前对话的明确用户请求。
+10.1 当存在处于 `需更新` 状态的客户端时，客户端卡片头部提供 `一键更新 (N)`。点击后先经过一次批量确认，说明将更新的客户端、配置备份与自定义 Skill 不覆盖；确认后依次写入 MCP 配置并安装或更新受管 Skill，不修改权限设置。完成后逐项展示已更新、已是最新、配置已更新但 Skill 未覆盖/失败、更新失败，并保持自定义 Skill 不被覆盖。
+10.2 当存在已写入配置或已安装 Skill 的客户端时，客户端卡片头部提供 `一键断开 (N)`。点击后必须经过确认，说明将移除 aiproxy MCP 配置并删除 AIProxy 管理的 Skill、原配置先备份、自定义 Skill 保留；确认后依次执行并逐项展示已断开、无配置可移除、配置已移除但自定义 Skill 保留/删除失败、断开失败。批量断开不修改其他权限或控制状态。
+11. 权限矩阵默认折叠，首屏只展示能力摘要和“查看权限分组”。展开后仅渲染本版可用能力，并按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组显示风险标签与“已启用/可用总数”；“批量授权…”入口仅在展开权限矩阵后显示。`manageThrottling` 位于控制桌面分组，默认禁止，可通过弱网、限速、丢包等设置关键词定位。`sendRequests` 明确说明会发出真实外部请求，`composeRequests` 明确说明会构造请求并经本地代理发送、可访问任意主机，二者独立授权；`manageRules` 明确说明只创建内存临时规则但仍会影响经过代理的匹配流量；`manageUserAutomation` 使用 error 色并说明可修改用户资源；`manageProxiedVerification` 说明会通过本地代理发出受控请求。预留能力 `exportSnapshots`、`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不渲染选择器，也不出现在设置搜索中。开启高风险能力的询问或始终允许状态都必须二次确认；删除类操作、撤销证书信任、非幂等重放、用户资源修改/删除和规则提升仍由 Agent Skill 要求当前对话的明确用户请求。
 11.1 新增权限迁移提示必须常驻：升级不会把 `manageRules` 迁移为任何自动化权限，也不会自动勾选新字段。用户必须显式开启并保存 `manageAutomation` 才能使用 8 个自动化工具。
 11.2 Map Local 批准根目录最多 10 个，只能通过系统文件夹选择器添加，并且只在 `manageAutomation` 开启时展示；每一项显示单行路径与移除按钮，路径不存在或不是目录时显示 warning，且不会自动删除。代理验证 origin 白名单只在 `manageProxiedVerification` 开启时展示，只接受规范化后的精确 `http` / `https` origin，不支持通配 host。代理验证还需要 `manageAutomation`；缺少时在权限矩阵内显示依赖 warning。
 11.3 自动化边界区必须说明首版仅开放 Rewrite 与 Map Local；`offline` / `proxy` / `external` 证据的差异由 Rules 页 Agent 实验展示，Settings 不重复渲染验证结果。
@@ -1396,9 +1586,10 @@ Compare Page 是面向 AI 的会话对比工作台，用于回答“这两次请
 
 | 文件 | 职责 |
 |------|------|
-| `pages/compare/index.tsx` | ComparePage 主页面，管理会话选择、payload 预览、AI 总结（Markdown 渲染）、Body diff 按需展开和截断提示 |
-| `features/session-compare/session-diff.helpers.ts` | 生成 summary / query / headers / body / timing diff；提供 lazy body diff、size guard、binary 状态和截断元数据 |
-| `features/session-compare/redaction.helpers.ts` | 对 AI payload 做默认脱敏 |
+| `pages/compare/index.tsx` | ComparePage 主页面，管理会话选择、payload 预览、AI 总结（Markdown 渲染）、Body diff 按需展开和截断提示；Protobuf 类型未确认 / 解码失败时显示告警 |
+| `features/session-compare/session-diff.helpers.ts` | 生成 summary / query / headers / body / timing diff；提供 lazy body diff、size guard、binary 状态和截断元数据；对已确认的 Protobuf 解码结果生成可见字段 diff、`omittedFields`、`schemaComparison`、`partial` 与未比较帧，并保持 `includeBodyForAi=false` 时不带入解码值、帧路径或正文派生状态 |
+| `features/session-compare/use-session-compare.ts` | 仅对已确认绑定且已完成的 Protobuf 会话复用 Inspector 的 `useProtobufDecodeQuery` 与查询键；有界并发、取消与乱序隔离 |
+| `features/session-compare/redaction.helpers.ts` | 对 AI payload 做默认脱敏，并覆盖 Protobuf 新增元信息（类型、描述符摘要、终止状态、schema 差异说明） |
 | `services/commands/ai.ts` | AI settings、连接测试、diff 总结命令包装 |
 | `pages/compare.test.tsx` | Compare 页面集成测试，覆盖 lazy Body diff、binary body 状态和截断展开 |
 
@@ -1409,6 +1600,7 @@ Body diff 行为：
 - 单次 Body diff 有字符数 guard；超过 guard 时不计算详细 entries，并显示跳过原因。
 - 详细 Body diff entries 有上限；被截断时 section 展示 warning，并通过 `Show all changes` 展开当前已装载 entries。
 - 非文本 / binary body 明确显示 `Non-text or binary`，不再误报为未捕获 body。
+- **Protobuf / gRPC 对比**（`已实现`）：只消费两侧已完成会话中已确认的类型绑定（`useProtobufDecodeQuery`，未确认候选不参与）；默认走类型感知投影后比较，结果显式区分“可见字段无差异”（`comparison.visibleFieldsEqual`）与完整相等，列出 `omittedFields`，并单独呈现 `schemaComparison`（描述符 SHA-256 / 消息类型 / 描述符集 / RPC 方法）；schema 不同即使投影相同也显示差异，不暗示业务含义相等。任一侧 `bodyCoverage.complete=false`（含 `outputTruncated`、`decodeLimit`、`captureTruncated`、`httpLayerUnresolved`、`decodeErrorFrames`、`unknownFields`、`bodyUnavailable`）时标记 `partial`、给出原因与未比较帧；`bodyUnavailable` 不显示为零帧完整；descriptor 未定义的未知字段按字段号列在 `omittedFields`（`unknownField`），不进入 JSON 也不得被视为完整字段证据。响应 `termination.trust` 非 `valid` 时单独展示状态缺失 / 无效 / 冲突，不显示成功；请求与裸 Protobuf 的 `notApplicable` 不阻止正文覆盖展示。AI 摘要沿用同一默认投影与覆盖标记；`includeBodyForAi` 关闭时预览与实际发送载荷都不含解码值、`frames[i]` 路径或正文派生状态。显式 raw 视图（需授权）才恢复原始字段值、bytes Base64 与真实 map 键，且不进入默认 AI 载荷。
 
 事件流：
 
@@ -1417,9 +1609,11 @@ Sessions 右键 Set as Compare Base
 -> Sessions 右键 Compare with...
 -> navigate /compare?left=<base>&right=<current>
 -> ComparePage 按需加载两个 Session detail/body
+-> Protobuf 会话：仅当两侧已完成且对应方向存在已确认绑定 → 复用 useProtobufDecodeQuery 解码；候选 / 未确认不请求
 -> buildSessionDiffPayload(redacted, bodyDiffMode="summary") 生成默认工作台视图
+-> Protobuf：payload 附带 coverage / comparison / schemaComparison；partial 或 schema 差异显式呈现
 -> 用户展开 Body section 时 buildSessionDiffPayload(redacted, expandedBodySections=...)
--> 用户预览 payload 或手动 Generate Summary 时生成 bounded AI payload
+-> 用户预览 payload 或手动 Generate Summary 时生成 bounded AI payload（includeBodyForAi 关闭时不含 Protobuf 解码值 / 路径 / 状态文本）
 -> summarize_session_diff 返回 AI 总结
 ```
 
@@ -1823,7 +2017,7 @@ nextAction        = [certGenerated, certTrusted, proxyRunning, systemProxyOrManu
 
 ### 15.1 页面目标
 
-- 离线提供覆盖主要功能的用户指南，按四组组织（快速上手 / 抓包与检视 / 规则与改写 / 进阶），含证书安装、会话检视、DNS 映射、WebSocket、Rewrite、脚本、限速、断点、映射（本地/远程）、集合与环境变量、Compose、Insights、会话对比、设置、Agent 接入等，无需维护独立文档站。
+- 离线提供覆盖主要功能的用户指南，按四组组织（快速上手 / 抓包与检视 / 规则与改写 / 进阶），含证书安装、会话检视、DNS 映射、WebSocket、Protobuf / gRPC 解码、Rewrite、脚本、限速、断点、映射（本地/远程）、集合与环境变量、Compose、Insights、会话对比、设置、Agent 接入等，无需维护独立文档站。
 - 文档源单一：`apps/desktop/user-guides/*.md` 是应用内置指南的事实源，经 Vite `@docs` 别名 + `import.meta.glob ?raw` eager 内联进前端 bundle。
 
 ### 15.2 低保真线框

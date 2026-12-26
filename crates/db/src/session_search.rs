@@ -81,6 +81,8 @@ pub enum SessionSearchField {
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionSearchFilter {
+    /// Only sessions attributed to this standalone capture run.
+    pub run_id: Option<String>,
     pub host: Option<String>,
     pub host_contains: Option<String>,
     pub path_contains: Option<String>,
@@ -223,19 +225,19 @@ fn query_sessions(
     cursor: Option<&str>,
     completion_range: Option<CompletionRange>,
 ) -> Result<SessionQueryRows, DbError> {
-    if let (Some(min), Some(max)) = (filter.status_min, filter.status_max) {
-        if min > max {
-            return Err(DbError::Validation(
-                "statusMin must not be greater than statusMax".to_string(),
-            ));
-        }
+    if let (Some(min), Some(max)) = (filter.status_min, filter.status_max)
+        && min > max
+    {
+        return Err(DbError::Validation(
+            "statusMin must not be greater than statusMax".to_string(),
+        ));
     }
-    if let (Some(min), Some(max)) = (filter.min_duration_ms, filter.max_duration_ms) {
-        if min > max {
-            return Err(DbError::Validation(
-                "minDurationMs must not be greater than maxDurationMs".to_string(),
-            ));
-        }
+    if let (Some(min), Some(max)) = (filter.min_duration_ms, filter.max_duration_ms)
+        && min > max
+    {
+        return Err(DbError::Validation(
+            "minDurationMs must not be greater than maxDurationMs".to_string(),
+        ));
     }
 
     let limit = limit.clamp(1, MAX_SESSION_SEARCH_LIMIT);
@@ -250,6 +252,28 @@ fn query_sessions(
             "session_summaries",
             &["failure_origin", "failure_kind"],
         )? && crate::connection::table_has_columns(conn, "session_details", &["failure_message"])?;
+    let run_filter_available =
+        crate::connection::table_has_columns(conn, "capture_run_sessions", &["run_id"])?;
+
+    if let Some(run_id) = filter
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if run_filter_available {
+            conditions.push(format!(
+                "EXISTS (SELECT 1 FROM capture_run_sessions association \
+                 WHERE association.session_id = s.id AND association.run_id = ?{index})"
+            ));
+            values.push(Value::Text(run_id.to_string()));
+            index += 1;
+        } else {
+            // Older databases have no run attribution; never match them by
+            // guessing from timestamps.
+            conditions.push("0".to_string());
+        }
+    }
 
     match completion_range {
         Some(CompletionRange::After(sequence)) => {
@@ -385,13 +409,7 @@ fn query_sessions(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        conditions.push(
-            if matches!(completion_range, Some(CompletionRange::Snapshot { .. })) {
-                format!("julianday(s.started_at) >= julianday(?{index})")
-            } else {
-                format!("s.started_at >= ?{index}")
-            },
-        );
+        conditions.push(request_time_bound("s.started_at", index, true));
         values.push(Value::Text(started_after.to_string()));
         index += 1;
     }
@@ -402,13 +420,7 @@ fn query_sessions(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        conditions.push(
-            if matches!(completion_range, Some(CompletionRange::Snapshot { .. })) {
-                format!("julianday(s.started_at) <= julianday(?{index})")
-            } else {
-                format!("s.started_at <= ?{index}")
-            },
-        );
+        conditions.push(request_time_bound("s.started_at", index, false));
         values.push(Value::Text(started_before.to_string()));
         index += 1;
     }
@@ -517,32 +529,31 @@ fn query_sessions(
             ));
         }
         let comparison = filter.sort_order.comparison();
-        if let Some(column) = filter.sort_by.sql_column() {
+        let (ms, ns) = request_time_parts("s.started_at");
+        let (column_prefix, param_prefix) = if let Some(column) = filter.sort_by.sql_column() {
             let sort_value = cursor.sort_value.ok_or_else(|| {
                 DbError::Validation("cursor is missing its sort value".to_string())
             })?;
-            conditions.push(format!(
-                "({column} {comparison} ?{index} OR \
-                 ({column} = ?{index} AND \
-                  (s.started_at {comparison} ?{started} OR \
-                   (s.started_at = ?{started} AND s.id {comparison} ?{id}))))",
-                started = index + 1,
-                id = index + 2
-            ));
             values.push(Value::Integer(sort_value));
-            values.push(Value::Text(cursor.started_at));
-            values.push(Value::Text(cursor.id));
-            index += 3;
+            index += 1;
+            (format!("{column}, "), format!("?{}, ", index - 1))
         } else {
-            conditions.push(format!(
-                "(s.started_at {comparison} ?{index} OR \
-                 (s.started_at = ?{index} AND s.id {comparison} ?{next}))",
-                next = index + 1
-            ));
-            values.push(Value::Text(cursor.started_at));
-            values.push(Value::Text(cursor.id));
-            index += 2;
+            (String::new(), String::new())
+        };
+        let (cursor_ms, cursor_ns) = request_time_parts(&format!("?{index}"));
+        if column_prefix.is_empty() {
+            // Expose the leading expression to SQLite's range planner. The
+            // tuple below resolves ties within the cursor's millisecond.
+            conditions.push(format!("{ms} {comparison}= {cursor_ms}"));
         }
+        conditions.push(format!(
+            "({column_prefix}{ms}, {ns}, s.id) {comparison} \
+             ({param_prefix}{cursor_ms}, {cursor_ns}, ?{})",
+            index + 1
+        ));
+        values.push(Value::Text(cursor.started_at));
+        values.push(Value::Text(cursor.id));
+        index += 2;
     }
 
     let where_clause = if conditions.is_empty() {
@@ -566,19 +577,14 @@ fn query_sessions(
             order.to_owned(),
         )
     } else {
-        let order_clause = match filter.sort_by.sql_column() {
-            Some(column) => format!(
-                "{column} {}, s.started_at {}, s.id {}",
-                filter.sort_order.sql(),
-                filter.sort_order.sql(),
-                filter.sort_order.sql()
-            ),
-            None => format!(
-                "s.started_at {}, s.id {}",
-                filter.sort_order.sql(),
-                filter.sort_order.sql()
-            ),
-        };
+        let direction = filter.sort_order.sql();
+        let (ms, ns) = request_time_parts("s.started_at");
+        let primary = filter
+            .sort_by
+            .sql_column()
+            .map(|column| format!("{column} {direction}, "))
+            .unwrap_or_default();
+        let order_clause = format!("{primary}{ms} {direction}, {ns} {direction}, s.id {direction}");
         ("session_summaries s", "0", order_clause)
     };
     let failure_columns = if failures_available {
@@ -690,6 +696,29 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummaryRow
     })
 }
 
+// Match the existing timeline expression index for the UTC millisecond,
+// then compare the remaining six fractional digits without floating-point
+// rounding. Expressions are column names or numbered placeholders, never data.
+pub(crate) fn request_time_parts(expr: &str) -> (String, String) {
+    let millis = crate::test_timelines::REQUEST_TIME_SQL.replace("started_at", expr);
+    let nanos = format!(
+        "CASE WHEN substr({expr}, 20, 5) GLOB '.[0-9][0-9][0-9][0-9]'
+         THEN substr(substr({expr}, 24, length({expr}) - 23 - CASE
+            WHEN substr({expr}, -6, 1) IN ('+', '-') THEN 6
+            WHEN substr({expr}, -1) IN ('Z', 'z') THEN 1 ELSE 0 END) || '000000', 1, 6)
+         ELSE '000000' END"
+    );
+    (millis, nanos)
+}
+
+pub(crate) fn request_time_bound(column: &str, index: usize, lower: bool) -> String {
+    let (ms, ns) = request_time_parts(column);
+    let (bound_ms, bound_ns) = request_time_parts(&format!("?{index}"));
+    let op = if lower { ">=" } else { "<=" };
+    // Keep an indexable range even when SQLite cannot seek on the tuple.
+    format!("({ms} {op} {bound_ms} AND ({ms}, {ns}) {op} ({bound_ms}, {bound_ns}))")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,6 +778,51 @@ mod tests {
             rusqlite::params![format!("{id}-detail"), id, query_params],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn short_fractions_with_offsets_match_utc_bounds_and_cursor() {
+        let conn = open_in_memory().unwrap();
+        insert_session(&conn, "a", "test", "2026-12-21T11:00:00.1+01:00", 200);
+        insert_session(&conn, "b", "test", "2026-12-21T09:00:00.12-01:00", 200);
+        let filter = SessionSearchFilter {
+            started_after: Some("2026-12-21T10:00:00.100Z".into()),
+            started_before: Some("2026-12-21T10:00:00.12+00:00".into()),
+            ..Default::default()
+        };
+
+        let first = search_sessions(&conn, &filter, 1, None).unwrap();
+        let next = search_sessions(&conn, &filter, 1, first.next_cursor.as_deref()).unwrap();
+
+        assert_eq!(first.items[0].id, "b");
+        assert_eq!(next.items[0].id, "a");
+        assert!(!next.truncated);
+    }
+
+    #[test]
+    fn utc_bounds_and_pagination_preserve_subsecond_order() {
+        let conn = open_in_memory().unwrap();
+        insert_session(&conn, "a", "test", "2026-12-21T10:00:00Z", 200);
+        insert_session(&conn, "b", "test", "2026-12-21T10:00:00.500+00:00", 200);
+        insert_session(
+            &conn,
+            "c",
+            "test",
+            "2026-12-21T11:00:00.500000001+01:00",
+            200,
+        );
+        let filter = SessionSearchFilter {
+            started_after: Some("2026-12-21T10:00:00Z".into()),
+            started_before: Some("2026-12-21T10:00:00.500Z".into()),
+            ..Default::default()
+        };
+
+        let page = search_sessions(&conn, &filter, 1, None).unwrap();
+        let next = search_sessions(&conn, &filter, 1, page.next_cursor.as_deref()).unwrap();
+
+        assert_eq!(page.items[0].id, "b");
+        assert_eq!(next.items[0].id, "a");
+        assert!(!next.truncated);
     }
 
     #[test]
@@ -1015,5 +1089,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, DbError::Validation(_)));
+    }
+
+    #[test]
+    fn run_filter_uses_immutable_attribution_and_fails_closed_without_the_table() {
+        let conn = open_in_memory().unwrap();
+        insert_session(
+            &conn,
+            "inside",
+            "api.example.com",
+            "2026-10-17T10:00:00Z",
+            200,
+        );
+        insert_session(
+            &conn,
+            "outside",
+            "api.example.com",
+            "2026-10-17T10:00:01Z",
+            200,
+        );
+        crate::capture_runs::start_run(&conn, "run-1", "2026-10-17T09:59:59Z").unwrap();
+        crate::capture_runs::associate_session(&conn, "run-1", "inside").unwrap();
+        let filter = SessionSearchFilter {
+            run_id: Some("run-1".into()),
+            ..SessionSearchFilter::default()
+        };
+        let page = search_sessions(&conn, &filter, 20, None).unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["inside"]
+        );
+        let missing = search_sessions(
+            &conn,
+            &SessionSearchFilter {
+                run_id: Some("missing".into()),
+                ..SessionSearchFilter::default()
+            },
+            20,
+            None,
+        )
+        .unwrap();
+        assert!(missing.items.is_empty());
+
+        conn.execute_batch("DROP TABLE capture_run_sessions;")
+            .unwrap();
+        let legacy = search_sessions(&conn, &filter, 20, None).unwrap();
+        assert!(legacy.items.is_empty());
     }
 }

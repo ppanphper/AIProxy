@@ -275,6 +275,7 @@ mod tests {
             text.len(),
             false,
             true,
+            None,
         )
     }
 
@@ -288,11 +289,13 @@ mod tests {
             raw_request_head: None,
             raw_response_head: None,
             request_body: Some(text_body("3ae52ef7", "text/plain")),
+            request_body_state: None,
             request_headers: vec![
                 header(":method", "POST", Some(true)),
                 header("content-type", "text/plain", None),
             ],
             response_body: Some(text_body(r#"{"result":"cafe"}"#, "application/json")),
+            response_body_state: None,
             response_headers: vec![header("content-type", "application/json", Some(false))],
             map_traces: Vec::new(),
             rewrite_traces: Vec::new(),
@@ -388,6 +391,7 @@ mod tests {
             4,
             false,
             false,
+            None,
         );
         assert_eq!(
             script_body(Some(&binary)),
@@ -404,6 +408,7 @@ mod tests {
             2,
             false,
             true,
+            None,
         );
         assert_eq!(
             script_body(Some(&invalid_utf8)),

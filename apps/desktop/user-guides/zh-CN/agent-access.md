@@ -15,11 +15,61 @@ aiproxy-capture --data-dir DIR run --port 0
 ```
 
 1. 读取 stdout 的 `ready` JSON，把 `proxyUrl` 设为测试客户端的 HTTP 和 HTTPS 代理。代理仅监听本机，不改系统代理。端口 `0` 自动分配，省略时使用 `8888`。同一目录只能运行一个抓包进程。
-2. 在 MCP 客户端新建本地 stdio 服务，命令为 `aiproxy-mcp` 的绝对路径，参数为 `["--data-dir", "DIR"]`。重载后可以问：“等待下一条失败请求，引用 sessionId 说明原因。”`runtimeKind=headless` 时桌面和控制通道均为关闭状态，这是正常的。
+2. 在 MCP 客户端新建本地 stdio 服务，命令为 `aiproxy-mcp` 的绝对路径，参数为 `["--data-dir", "DIR"]`。重载后可以问：“等待下一条失败请求，引用 sessionId 说明原因。”`runtimeKind=headless` 时桌面不可用是正常的；`controlAvailable` 只会在此目录明确允许控制抓包后为 true。
 3. HTTPS 默认透传。只对授权测试主机解密时，先停止抓包，运行 `aiproxy-capture --data-dir DIR ca init`，只让测试客户端信任 `certPath` 指向的公开证书。再用 `run --port 0 --intercept-host api.example.test` 启动，多个主机重复传参。不接受通配符，内置排除优先。上游证书必须有效；不自动安装证书，勿共享 CA 私钥。
 4. Ctrl+C 或 Unix SIGTERM 停止，等待写入结束。历史会话保留，重复 `init` 不清空。心跳超过 120 秒后为 `unknown`，不要将历史数据当作实时抓包。
 
+如果希望 Agent 自己启动和停止隔离抓包，先执行 `aiproxy-capture --data-dir DIR agent-access enable --control`；不带 `--control` 的 enable 仍只读。重新加载 MCP 后，`get_app_status` 会显示 `controlAvailable=true`，工具清单增加 `headless_start` 和 `headless_stop`。前者只绑定回环地址，可传精确的 `interceptHosts`；缺少 CA 时只为该目录生成证书并返回 `certPath`，不会安装或信任。后者只停止本 MCP 进程拥有的运行并等待写入结束；终端已启动的运行不会被接管。MCP 退出时子进程收到管道关闭并正常排空。该授权不允许重发、系统代理或系统证书操作，也不会绕过终端启动的 `run`。要创建随本次运行消失的改写，再用 `--rules` 开放 `manageRules`；可用工具为 `headless_create_rule`、`headless_list_rules`、`headless_remove_rule`，仅支持设置/移除响应头、替换响应正文和映射到现有本地文件，TTL 为 1–3600 秒。期限由抓包子进程执行，规则不写桌面数据库；停止后不再保留。`verify` 遇到带有改写或映射痕迹的会话会以 `RULE_INTERVENTION` 判为证据不足，不能作为干净基线。
+
+### <a id="headless-verify"></a>按运行检查 CI 证据（headless）
+
+每次 `run` 创建独立运行。就绪 JSON、心跳和状态工具会返回 `runId`；也可传 `--run-id` 指定 1–128 位字母、数字、`-` 或 `_` 组成的 ID，同一目录不能复用已有 ID。强制结束、崩溃或仍在运行的运行不是正常结束的运行。正常停止后，`verify` 只读检查该运行，不启动代理、不发请求，也不接受未被本次运行写入、或仅有草稿的断言作为成功。
+
+检查文件必须是 `confirmed` 案例；`draft` 不算已确认断言。`request` 按精确方法、主机和路径选已完成的会话；没有 `occurrence` 时命中多条不能自动选一条，需填从 1 开始的序号。`jsonPath` 只检查完整、可解析且不超过 20 MiB 的已解码响应正文；捕获截断、正文未解码、损坏或没有正文都不能通过。
+
+```json
+{
+  "schemaVersion": 1,
+  "cases": [{
+    "id": "orders",
+    "status": "confirmed",
+    "steps": [{
+      "id": "fetch",
+      "request": {"method": "GET", "host": "api.example.test", "path": "/orders"},
+      "assertions": [
+        {"id": "status", "type": "status", "equals": 200},
+        {"id": "offer", "type": "jsonPath", "path": "$.offer", "equals": true},
+        {"id": "fast", "type": "durationMs", "atMost": 800}
+      ]
+    }]
+  }]
+}
+```
+
+在测试命令结束后执行 `aiproxy-capture --data-dir DIR verify --run-id RUN --check check.json --report-dir reports`。JSONPath 可用 `equals`（包括 `null`）或 `exists` 二选一；耗时断言用 `atLeast` / `atMost`。退出码 `0` 只表示至少一项已确认断言且全部必需断言通过；`1` 为断言失败或证据不足；`2` 为检查文件错误；`3` 为运行未找到、未正常结束、数据库不可用或报告写入失败。`reports/report.json` 和 `report.junit.xml` 按案例、步骤、断言与会话 ID 定位；默认不写响应中的任意字符串或对象值，JUnit 将无法判定写成 error。不要把未脱敏的响应值写进检查文件；本版检查不执行规则、不重放请求，也不代替 MCP 的脱敏读取。
+
+### <a id="android-usb-capture"></a>通过 USB 抓取 Android 流量（headless）
+
+`run --usb` 通过 `adb reverse` 把设备本地端口转发到本机回环代理，再把设备全局 HTTP 代理设为 `127.0.0.1:<devicePort>`，因此不要求手机与电脑在同一 Wi-Fi。它只操作通过 adb 连接、状态为 `device` 的 Android 设备，需要本机可用的 `adb`，不会 root 设备，也不会自动信任证书。
+
+1. 连接设备并确认已授权 USB 调试：`aiproxy-capture --data-dir DIR adb devices`。`unauthorized` 表示需要在手机上允许 USB 调试；多台就绪设备用 `--serial SERIAL` 指定目标。
+2. 准备并信任 CA。`run --usb` 只改变传输路径，不解密 HTTPS；需要解密时，先在 `DIR` 执行 `ca init`，再运行 `aiproxy-capture --data-dir DIR adb install-cert --serial SERIAL`，在手机上确认安装并信任根证书（通常还需在受信任凭据中确认）。`install-cert` 成功只表示证书已推送并打开设置界面，仍需手动确认。只信任自己的测试设备。
+3. 启动 USB 抓包：
+
+   ```text
+   aiproxy-capture --data-dir DIR run --port 8888 --intercept-host api.example.test --usb --serial SERIAL
+   ```
+
+   `--intercept-host` 按需重复传入；不传时 HTTPS 仍透传。`--device-port` 可省略，默认使用代理实际绑定的端口，因此 `--port 0` 也可用；多台设备必须指定 `--serial`。ready JSON 的 `usb` 字段包含 `serial`、`devicePort` 和 `proxyAddress`。
+4. 正常停止（Ctrl+C、Unix SIGTERM 或 Windows Ctrl+Break）时，会先清除仍为本次写入值的设备代理，排空本机代理后清理 `adb reverse` 映射。清理前如发现代理或映射已被改成其他值，会保留改动并输出告警；删除前还会再次核对映射是否仍指向本次 host 端口。adb 不能原子地比较并删除映射，若映射在最后一次核对与删除之间被其他进程替换，仍可能被删除；每次实际删除都会在 stderr 说明这一限制，删除后新出现的映射不会被删除并会告警。清理失败时命令非零退出并列出每项失败；强制结束进程、断电、拔出设备或 adb server 重启可能留下代理，重新连接后可运行 `aiproxy-capture --data-dir DIR adb clear-proxy --serial SERIAL`，并检查 `adb reverse --list`。
+
+设备已有非空全局 HTTP 代理，或目标设备端口已有反向映射时，`run --usb` 会拒绝启动，避免覆盖现有配置；请先清理，或用 `--device-port` 选择另一个未映射的端口。也可单独使用 `adb set-proxy --host HOST --port PORT` 和 `adb clear-proxy` 管理设备代理。只有遵循系统全局代理的 TCP 流量会被抓取，绕过代理的应用和 UDP/QUIC 不在范围内。
+
+**并行抓包与大响应**　桌面端与 CLI 可使用不同端口和数据目录同时抓包。超过 20 MiB 的缓冲响应会暂存到系统临时目录下的 `aiproxy-response-spool`。每个进程使用独立子目录，按写入量累计，活跃文件合计上限为 1 GiB。启动时只清理能确认所属进程已退出的实例，保留其他进程正在使用的文件和旧版无锁文件。超出配额或无法重新读取完整临时文件时，客户端收到 HTTP 502。可减少并发大文件下载后重试。
+
 Agent 接入默认关闭。启用后只读会话元数据、脱敏正文和 WebSocket 消息，不能读取原文、启停代理、重放或改规则。运行 `aiproxy-capture --data-dir DIR agent-access disable` 可在抓包期间撤销，下一次调用生效。**本地文件可能含原始凭据，模型服务商会收到所查询的内容。** 限制目录访问，测试结束后妥善清理，不要上传抓包目录或私钥。以下桌面入口、自动启动与审批说明不适用于此模式。
+
+首版 headless 模式**不开放 Protobuf / gRPC 字段解码**：`list_protobuf_descriptors` 与 `decode_session_protobuf` 不在无界面工具清单中；`get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 在 headless 下带 `decode: "protobuf"` 时，会在读取正文、申请临时授权或解析会话之前直接返回 `FEATURE_NOT_AVAILABLE`；不传 `decode` 行为不变。详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
 
 **Windows 目录权限：** `init` 不会自动将数据目录限制为当前用户。SQLite 数据库、Body 文件和 CA 私钥默认继承目录权限。首次抓包前请在文件夹“属性 → 安全”中确认访问权限，避免使用共享目录。`agent-access disable` 仅关闭 MCP 访问，不会改变文件权限。
 
@@ -93,7 +143,7 @@ Agent 接入默认关闭。启用后只读会话元数据、脱敏正文和 WebS
 
 设置页的 **权限预设** 是一个下拉框，当前值会显示为某个预设或“自定义”。首次选择“自定义”会复制“只读分析”；手动修改任一权限后会切到“自定义”；选择其他预设后仍可再选“自定义”，恢复本次编辑中最近一次自定义的权限开关与请求授权策略。预设只填写本地草稿，仍需点击 **保存更改** 才会生效。
 
-需要一次开启大量能力时，点击权限分组旁的 **批量授权…**。确认框会列出本版本全部可用能力，包括未脱敏消息体、系统代理、证书、删除会签等高风险管理项；确认后只写入草稿，不会立即生效。继续点击 **保存更改** 时，仍会再次要求确认高风险权限。后续版本保留但尚未开放的能力不会包含在批量授权中。
+需要一次开启大量能力时，先展开权限分组，再点击 **批量授权…**。确认框会列出本版本全部可用能力，包括未脱敏消息体、系统代理、证书、删除会签等高风险管理项；确认后只写入草稿，不会立即生效。继续点击 **保存更改** 时，仍会再次要求确认高风险权限。后续版本保留但尚未开放的能力不会包含在批量授权中。
 
 ## 首次安装与完整流程
 
@@ -127,6 +177,8 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 
 ### 连续查询和等待新会话
 
+`search_sessions` 与 `get_insights` 的时间范围包含起止时刻。时区不同但表示同一时刻的写法等效。例如同一天的上限为 `10:00:00Z` 时，会包含 `11:00:00+01:00`，并排除 `10:00:00.500Z`。使用 `since=5s` 等相对时间范围时，起点保留查询时刻的秒以下精度。 `startedAfter` 和 `startedBefore` 需要完整的 RFC 3339 时间，例如 `2026-12-21T11:00:00.12+01:00`。无法解析的时间会返回参数错误。
+
 使用 `search_sessions` 查看历史结果后，可把 `meta.watermark` 传给 `wait_for_sessions` 的 `afterWatermark`，沿用相同的筛选条件。等待按会话完成顺序返回结果，把返回的水位传给下一轮即可继续。可用 `minCount` 设置希望等到的数量，用 `limit` 控制单次最多返回多少条。超时可能带部分结果，空结果保留起始水位。
 
 收到 `cursorCompatibility=legacyReplay` 时，表明旧水位触发了保留历史的补查。按 `sessionId` 去重，并使用结果中的新版水位继续。若等待提示数据库需要升级，打开新版 AIProxy 桌面应用完成迁移。
@@ -134,6 +186,8 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 ### 按需读取大 JSON
 
 当 Agent 已经知道目标字段时，应使用 `get_session_body` 的 `jsonPaths`（例如 `$.preferences.local_premade_wizard_config_rc`），而不是分页读取完整消息体。JSON 字段提取采用流式扫描：单个消息体最多扫描 64 MiB，批量字段读取总预算为 256 MiB，但默认只返回目标字段。
+
+同一组工具的权限与响应预算：`get_session_body`/`get_session_fields` 的所有正文/字段读取模式都需要 **读取会话** 与 **读取正文**（`readSessions` + `readBodies`）；读取 raw/base64 还需 **读取原始正文**（`readRawBodies`），并保留临时授权询问流程。`get_websocket_messages` 只需要 **读取 WebSocket**（`readWebSocket`）。三者都受 `maxResponseBytes` 预算约束：WS 项在预算截断时可能带 `payloadTruncated=true`、`payloadTruncatedReason="responseBudget"`、`payloadReturnedBytes`，并在截断前缀无法做结构化键名脱敏时置 `redactionDegraded=true`——不完整的可见尾部以 `[REDACTION_TAIL_MASKED]` 掩码收尾（`meta.truncated=true`，`nextCursor` 指向下一条消息）；`get_session_fields` 可能返回 `data.hasMore=true` 与 `data.nextSessionIndex` 以续查剩余 session；仅字段限额裁剪用 `omittedByResultLimit`。连最小一项都放不下时返回 `RESULT_TOO_LARGE`。
 
 - 单个目标值最多返回 64 KiB；对象或数组超限时返回 `truncated=true` 和一层 `valueSummary`，其中最多列出 32 个直接 key 或 16 个数组项。
 - 需要继续下钻时，根据 `valueSummary.keys[].name` 拼接更具体的 `jsonPaths`，不要为了发现或读取已知字段而分页完整消息体。
@@ -150,9 +204,20 @@ Agent 可以在应用关闭时自动拉起并聚焦 AIProxy。**始终允许** �
 - `condition={"operator":"exists"}` 查找可见字段。`condition={"operator":"equals","value":0}` 匹配数字 0，字符串 `"0"` 需传字符串。工具需要 `readSessions` 和 `readBodies`，敏感字段和被脱敏的值均不会参与匹配。
 - 每页最多扫描 100 个候选会话、256 MiB 解码内容，单个消息体上限为 64 MiB。若 `scan.hasMore=true`，即使本页没有匹配，也可传入 `meta.nextCursor` 继续相同查询。续查沿用首次查询的时间范围和完成水位，新完成的会话需重新查询。
 
+## 读取 Protobuf / gRPC 字段
+
+已完成并已落库的 Protobuf / gRPC / gRPC-Web 会话，在桌面 Inspector 确认类型后可以通过 MCP 读取解码字段；进行中的 gRPC / gRPC-Web 只提供桌面本地、有界内存的实时时间线和未确认预览，不通过 MCP 暴露，也不能作为字段证据。完整流程、类型确认、状态判读与限制见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
+
+- `list_protobuf_descriptors`：只列出描述符摘要与已确认会话绑定摘要，不返回描述符原始字节，也不返回未确认的自动解码结果。名称和 RPC 方法摘要可分页续查；最终响应受 `maxResponseBytes` 预算裁剪，超限时按 `next*Offset` 续查并检查 `*Truncated` / `*Omitted`。
+- `decode_session_protobuf`：入参 `{ sessionId, part, descriptorSetId?, messageType?, redactionMode? }`。只对当前会话、当前方向精确匹配且描述符 SHA-256 一致的已确认绑定返回字段；未确认、参数与绑定不一致或裸 Protobuf 未绑定时返回 `resolution: "unconfirmedType"` 与候选摘要（不含解码值），提示用户在桌面端确认。结果分别包含 `bodyAvailability`、`bodyCoverage` 与 `termination`；`bodyUnavailable`（如正文被捕获预算丢弃）不会伪装成零帧完整结果。
+- 既有工具 `get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 支持可选的 `decode: "protobuf"`，省略时行为与旧版完全一致：`get_session_body` 返回固定的 `frames[]` 结构（数组下标与协议帧 `index` 恒等，trailer 与失败帧占位）；`get_session_fields` / `search_session_fields` 只接受单侧 `part`，未确认时返回 `PROTOBUF_TYPE_UNCONFIRMED`；`compare_sessions` 要求 `includeBody=true` 并使用单个 `bodyPart`。兼容矩阵与参数限制见[通过 MCP 使用](./protobuf-grpc.md#7-通过-mcp-使用)。
+- `list_protobuf_descriptors` 只需 **读取会话元数据**（`readSessions`）；其余 Protobuf 解码工具沿用 **读取会话元数据 + 读取消息体**（`readSessions` + `readBodies`，保留临时授权询问）；`raw` 模式（真实字段值、`bytes` Base64、真实 map 键）另需 **读取未脱敏消息体**（`readRawBodies`）。默认 `redacted-text` 在生成 diff、JSONPath、搜索匹配和脱敏记录之前先做类型感知投影：`bytes` / `Any` 只保留类型与长度，map 等动态键遮蔽，字符串与状态消息脱敏；`metadata` 模式不含解码值、Hex、`grpc-message` 文本或 `grpc-status-details-bin`。
+- 只处理已落库完成的会话，未完成返回 `SESSION_NOT_COMPLETED`，不读取进行中的部分正文；HTTP 状态码为 `0` 但已提交终态失败的会话可以读取。旧数据库缺少描述符/绑定表时返回 `SCHEMA_INCOMPATIBLE`，请先打开新版桌面应用完成迁移。
+- 字段搜索游标绑定描述符快照与会话绑定版本；翻页期间导入或删除描述符、修改绑定会返回 `CURSOR_STALE`，重新搜索即可。默认输出不包含合成敏感值的明文、Base64 或 map key 形式。
+
 ## 控制权限
 
-控制权限位于读取权限下方，完整权限矩阵默认折叠。首屏的“Agent 当前能力”摘要只展示已经保存的权限；草稿中的改动要保存后才生效。已保存的本地 Agent 接入关闭时，摘要不会列出可读取或可控制能力，而是说明 Agent 当前不能读取或控制流量。展开矩阵后按“控制桌面 / 危险操作 / 修改请求 / Agent 自动化”分组查看，仅显示本版可用的能力。可请求临时授权的能力使用 **禁止 / 请求时询问 / 始终允许** 三态选择器；**读取会话元数据**只提供 **禁止 / 始终允许**。系统代理、根证书、删除会话、脚本、跨主机映射、用户自动化和全局自动化默认 **禁止**。新自动化权限不会因为旧版临时规则权限或升级而自动开启。
+控制权限位于「权限设置」中的读取权限分组下方，完整权限矩阵默认折叠。首屏的“当前生效权限”卡片只展示已经保存的权限；草稿中的改动要保存后才生效。已保存的本地 Agent 接入关闭时，摘要不会列出可读取或可控制能力，而是说明 Agent 当前不能读取或控制流量。展开矩阵后按“控制桌面 / 危险操作 / 修改请求 / Agent 自动化”分组查看，仅显示本版可用的能力。可请求临时授权的能力使用 **禁止 / 请求时询问 / 始终允许** 三态选择器；**读取会话元数据**只提供 **禁止 / 始终允许**。系统代理、根证书、删除会话、脚本、跨主机映射、用户自动化和全局自动化默认 **禁止**。新自动化权限不会因为旧版临时规则权限或升级而自动开启。
 
 基础控制权限：
 
@@ -285,7 +350,7 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 
 有包含目标字段的抓包时，可以让 Agent 使用 `create_session_patch`。单字段改写就是 `jsonOps` 中只有一个元素；多字段改写一次可提交 1-30 个 `set`。工具需要 **读取会话**、**读取响应体**（`readBodies`）和 **管理自动化**（`manageAutomation`）权限。默认只预览，创建时指定 `mode=create` 并提供重试可复用的 `idempotencyKey`。规则默认生效 10 分钟。
 
-目标必须在响应中已存在且可见：标量只能替换为 JSON 标量，已有数组只能清空为 `[]`。重复路径、父子重叠、敏感目标以及命中脱敏规则的原值或替换值都会被拒绝。匹配范围来自抓包请求，包含主机、端口、路径、HTTP 方法及可识别的路由参数。字段同名或匹配范围有歧义时，Agent 会收到候选路径或待选参数。若当前匹配流量走 HTTP/2，工具会提示响应体改写会被跳过，并报告工作区保存值和运行值。需要切换时，在工作区设置中关闭 HTTP/2 并重新启动抓包，再申请创建。
+目标必须在响应中已存在且可见：标量只能替换为 JSON 标量，已有数组只能清空为 `[]`。重复路径、父子重叠、敏感目标以及命中脱敏规则的原值或替换值都会被拒绝。匹配范围来自抓包请求，包含主机、端口、路径、HTTP 方法及可识别的路由参数。字段同名或匹配范围有歧义时，Agent 会收到候选路径或待选参数。HTTP/2 与 HTTP/1.1 流量都支持响应体字段改写；预检仍会报告工作区保存的 HTTP/2 设置、运行值与观测到的协议。
 
 `active` 表示规则已加载。让 Agent 使用 `wait_for_session_patch`，传入本次创建返回的 `changeId`，然后在真实客户端重新打开对应页面。工具要求读取会话、读取响应体和管理自动化权限。它会在最多 30 秒内检查目标规则追踪和每项预期，返回已验证、跳过、值或追踪不符、证据不足、超时或规则过期；有会话证据时，`assertions[]` 为每个字段给出路径、脱敏的期望和实际值、`valueAvailable` 与 `passed`。超时或过期时数组为空。证据记录可通过 `get_automation_change` 查看。要继续检查后续请求，可以传回验证结果中的 `watermark`。
 
@@ -327,6 +392,10 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 `clear_agent_automation` 只清理当前安装实例中 Agent 自有的资源，不删除或恢复用户资源，也不能替代针对某个 change 的资源级回滚。它按所有权直接删除资源和元数据，并终止这些资源的完整 change 历史，不会通过回滚最后一个 change 恢复出更早的 Agent 版本；发布运行时后仍有目标残留时返回 `CLEANUP_INCOMPLETE`，不会报告成功。回滚按 change items 的资源版本与依赖检查；无关资源的后续变化不应阻断回滚，目标或依赖已变化则返回 `ROLLBACK_CONFLICT`。`runtimeGeneration` 用于说明证据和运行时快照的对应关系，不能把旧证据复用到新资源版本。
 
 ## 客户端状态与管理
+
+当有客户端处于 **需更新** 状态时，**连接 Agent 客户端** 卡片右上角会显示 **一键更新 (N)**。确认后会依次更新这些客户端的 MCP 配置并安装或更新受管 Skill：已有配置会先备份，自定义 Skill 不会被覆盖，权限设置保持不变。完成后会逐项列出每个客户端的结果；如果某个自定义 Skill 未被覆盖，请按结果提示单独重新连接并确认覆盖。
+
+当有客户端已写入配置或已安装 Skill 时，同一位置会显示 **一键断开 (N)**。确认后会依次移除 aiproxy MCP 配置并删除 AIProxy 管理的 Skill：原配置文件会先备份，自定义 Skill 不会被删除，其他权限设置保持不变；完成后同样逐项展示结果。
 
 客户端列表使用三种状态：
 
@@ -375,7 +444,7 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 - “为 `/api/items` 创建三条互斥的本地映射响应，分别返回正常、空数据和业务错误；用受控代理验证状态码与 JSON 字段，并给出证据等级和限制。”
 - “把刚才的改写实验改为常驻规则，验证后回滚；确认规则 → Agent 实验里没有残留资源。”
 
-如果 Agent 提示看不到响应体，先确认连接时选择了 **只读分析（默认值）**，或在 **读取权限** 中把 **读取消息体** 设为 **始终允许** 后保存；设为 **请求时询问** 时，Agent 会为具体会话弹出审批卡。
+如果 Agent 提示看不到响应体，先确认连接时选择了 **只读分析（默认值）**，或在 **权限设置** 中把 **读取消息体** 设为 **始终允许** 后保存；设为 **请求时询问** 时，Agent 会为具体会话弹出审批卡。
 
 ## 常见错误码
 
@@ -392,7 +461,15 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | 用户拒绝、30 秒内未审批，或授权被撤销。不要自动循环重试；让用户重新决定。 |
 | `CONTROL_UNAVAILABLE` | 抓包期间若本地控制入口或描述文件丢失，桌面端会自动恢复。几秒后用 `get_app_status` 检查；如仍不可用，检查桌面日志及桌面端与 MCP 版本。若应用已关闭，请先打开。 |
 | `AUDIT_UNAVAILABLE` | 审计日志不可写，敏感操作已被拒绝。检查数据目录权限，不要反复重试。 |
-| `FEATURE_NOT_AVAILABLE` | 自动化计划不支持远程映射、DNS、脚本、弱网、断点、全局作用域或 activation。弱网请使用本指南的独立工具。 |
+| `FEATURE_NOT_AVAILABLE` | 自动化计划不支持远程映射、DNS、脚本、弱网、断点、全局作用域或 activation；弱网请使用本指南的独立工具。headless 模式下 Protobuf 字段解码（含旧工具的 `decode: "protobuf"`）同样返回此错误。 |
+| `SESSION_NOT_COMPLETED` | 会话尚未落库完成（仅有 pending 或终态记录未提交）。解码只对已完成会话开放；等待会话真正结束并提交后重试，不要用摘要时间判断。 |
+| `PROTOBUF_TYPE_UNCONFIRMED` | 旧工具带 `decode: "protobuf"` 时，没有与当前会话、方向精确匹配的已确认类型绑定，或调用参数与绑定不一致。先到桌面 Inspector 的 **Protobuf** 标签页确认类型；`decode_session_protobuf` 会用 `resolution: "unconfirmedType"` 返回不含字段值的候选摘要。 |
+| `PROTOBUF_TYPE_AMBIGUOUS` / `PROTOBUF_MISSING_DESCRIPTOR` / `PROTOBUF_MISSING_TYPE` | RPC 路径命中多个候选、缺少描述符集或消息类型。先在桌面端导入含依赖的描述符集并确认当前会话的类型。 |
+| `PROTOBUF_NOT_APPLICABLE` | 会话不是 Protobuf / gRPC 类型，或请求方向不参与终止状态判定。不要对普通 JSON / 文本会话请求 Protobuf 解码。 |
+| `PROTOBUF_DESCRIPTOR_INVALID` / `PROTOBUF_DESCRIPTOR_TOO_LARGE` | 导入的 `.pb` / `.protoset` 不是合法 FileDescriptorSet（可能缺少 imports、被截断）或超过 4 MiB。用 `--include_imports` / `--as-file-descriptor-set` 重新生成。 |
+| `HTTP_LAYER_UNRESOLVED` | 无法证明外层 HTTP `Content-Encoding` 已完整移除（多条/合并编码头或旧数据）。不会二次解压或猜测；可读取原始正文，详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。 |
+| `PROTOBUF_DECODE_LIMIT` / `PROTOBUF_DECODE_FAILED` | 单帧/累计解压、复杂度、帧数或输出预算超限，或某帧解码失败。查看 `bodyCoverage` 原因、`partial` 与失败帧 `error`，不要把不完整结果当作字段不存在。 |
+| `CURSOR_STALE` | Protobuf 字段搜索翻页期间描述符集或会话绑定发生变化。重新发起搜索并从头分页。 |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | 计划或作用域已经变化。重新读取资源、执行 `validate_automation_plan`，不要手工沿用旧哈希。 |
 | `IDEMPOTENCY_CONFLICT` | 同一 `idempotencyKey` 已用于另一份计划。读取返回的 `changeId`，使用新的 key 或复用原计划。 |
 | `PLAN_HANDLE_EXPIRED` | `planId` 已过期、被淘汰、来自其他 sidecar/客户端，或 sidecar 已重启。把原计划和原 `idempotencyKey` 重新交给 validate；已生效会返回 `alreadyApplied=true`。 |
@@ -430,7 +507,11 @@ Agent 规则达到上限时返回 `RULE_LIMIT_EXCEEDED`；从规则页尝试修�
 
 ### Q: Agent 只能看到状态码，看不到响应内容？
 
-通常是消息体读取关闭。到 **设置 → Agent 接入 → 读取权限** 把 **读取消息体** 设为 **始终允许** 并保存，或重新连接时选择 **只读分析（默认值）**。保持 **请求时询问** 时，Agent 会为具体会话弹出一次审批卡。
+通常是消息体读取关闭。到 **设置 → Agent 接入 → 权限设置** 把 **读取消息体** 设为 **始终允许** 并保存，或重新连接时选择 **只读分析（默认值）**。保持 **请求时询问** 时，Agent 会为具体会话弹出一次审批卡。
+
+### Q: Agent 能读取 Protobuf / gRPC 的解码字段吗？
+
+可以，但只限**已落库完成**的会话，并且需要先在桌面 Inspector 对当前会话方向确认消息类型。Agent 可调用 `decode_session_protobuf`，或给 `get_session_body` 等旧工具加 `decode: "protobuf"`；默认只返回脱敏投影，`raw` 模式另需 **读取未脱敏消息体**。未确认绑定不会返回字段，只会给出候选摘要；裸 Protobuf 不会自动猜类型。无界面（headless）模式不支持字段解码。详见 [Protobuf / gRPC 解码指南](./protobuf-grpc.md)。
 
 ### Q: 为什么 Skill 显示“需更新”？
 

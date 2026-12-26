@@ -1,4 +1,5 @@
 use super::common::*;
+use aiproxy_adb::{validate_proxy_host, Adb, AdbError};
 use aiproxy_sys_util::CommandExt;
 
 #[derive(Debug, Deserialize)]
@@ -43,16 +44,7 @@ pub struct AndroidAdbProxyResult {
     pub proxy_address: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct AndroidAdbDevice {
-    pub serial: String,
-    pub state: String,
-    pub model: Option<String>,
-    pub product: Option<String>,
-    pub device: Option<String>,
-    pub transport_id: Option<String>,
-}
+pub use aiproxy_adb::AdbDevice as AndroidAdbDevice;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,7 +115,7 @@ pub struct InstallHarmonyCertificateViaHdcInput {
 pub async fn get_certificate_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<CertificateStateSnapshot, String> {
-    // M15: is_cert_trusted_on_platform spawns subprocesses (security/certutil);
+    // M15: the platform trust probe spawns subprocesses (powershell/security);
     // offload so the IPC worker is not parked.
     let state = Arc::clone(state.inner());
     run_blocking_command("get_certificate_status", move || {
@@ -240,6 +232,56 @@ pub async fn install_harmony_certificate_via_hdc(
     .await
 }
 
+/// Build the certificate status snapshot from an optional tri-state trust
+/// probe. `None` means there is no certificate to probe (definitively not
+/// trusted, no check failure). An `Unknown` probe keeps `trusted=false` as a
+/// conservative default but sets `trustCheckFailed` + `trustError` so the UI
+/// does not present it as an explicit "not trusted" state (O-2).
+fn build_certificate_state_snapshot(
+    cert_path: Option<String>,
+    fingerprint: Option<String>,
+    platform: aiproxy_tls_manager::Platform,
+    trust: Option<&aiproxy_tls_manager::TrustStatus>,
+) -> CertificateStateSnapshot {
+    let (trusted, trust_check_failed, trust_error) = match trust {
+        Some(status) => {
+            let diagnostic = status.diagnostic();
+            (
+                diagnostic.trusted,
+                diagnostic.trust_check_failed,
+                diagnostic.trust_error,
+            )
+        }
+        None => (false, false, None),
+    };
+    CertificateStateSnapshot {
+        cert_path,
+        fingerprint,
+        trusted,
+        platform: platform.to_string(),
+        trust_check_failed,
+        trust_error,
+    }
+}
+
+/// Log a failed platform trust probe with its structured reason. The probe
+/// itself already logs; this adds the desktop-command context for diagnosis.
+fn log_certificate_trust_probe_failure(
+    cert_path: &std::path::Path,
+    trust: &aiproxy_tls_manager::TrustStatus,
+) {
+    if let Some(error) = trust.error() {
+        tracing::warn!(
+            component = "desktop.commands",
+            event = "certificate_trust_probe_failed",
+            path = %cert_path.to_string_lossy(),
+            kind = %error.kind,
+            error = %error.message,
+            "certificate_trust_probe_failed"
+        );
+    }
+}
+
 pub(crate) fn get_certificate_status_impl(
     state: Arc<AppState>,
 ) -> Result<CertificateStateSnapshot, String> {
@@ -249,12 +291,7 @@ pub(crate) fn get_certificate_status_impl(
         .map_err(|e| app_error(ERR_INTERNAL, format!("failed to resolve cert storage: {e}")))?;
 
     if !storage.root_cert_exists() {
-        let status = CertificateStateSnapshot {
-            cert_path: None,
-            fingerprint: None,
-            trusted: false,
-            platform: platform.to_string(),
-        };
+        let status = build_certificate_state_snapshot(None, None, platform, None);
         state.update_cert_status(status.clone());
         return Ok(status);
     }
@@ -277,15 +314,17 @@ pub(crate) fn get_certificate_status_impl(
         )
     })?;
 
-    let trusted = is_cert_trusted_on_platform(storage.root_cert_path(), platform);
+    let trust =
+        aiproxy_tls_manager::probe_cert_trust_on_platform(storage.root_cert_path(), platform);
+    log_certificate_trust_probe_failure(storage.root_cert_path(), &trust);
     let cert_path = certificate_display_path(&storage, platform);
 
-    let status = CertificateStateSnapshot {
-        cert_path: Some(cert_path),
-        fingerprint: Some(root_ca.fingerprint().to_string()),
-        trusted,
-        platform: platform.to_string(),
-    };
+    let status = build_certificate_state_snapshot(
+        Some(cert_path),
+        Some(root_ca.fingerprint().to_string()),
+        platform,
+        Some(&trust),
+    );
 
     state.update_cert_status(status.clone());
 
@@ -313,10 +352,43 @@ pub struct SetupDiagnostic {
     pub cert_present: bool,
     pub cert_path: Option<String>,
     pub cert_trusted: bool,
+    /// True when the platform trust probe failed (O-2); `cert_trusted` is then
+    /// `false` only as a conservative default and the UI must not tell the
+    /// user to re-install/trust the certificate based on this result alone.
+    pub trust_check_failed: bool,
+    /// Reason for the failed trust probe (set only when `trust_check_failed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_error: Option<String>,
     pub adb_available: bool,
     pub hdc_available: bool,
     pub ios_simulator_tooling: bool,
     pub checks: Vec<DiagnosticCheck>,
+}
+
+/// Message for the `cert_trusted` diagnostic check. A failed probe surfaces
+/// `trustCheckFailed` and its reason instead of claiming the certificate is
+/// untrusted or telling the user to redo the trust step (O-2).
+fn cert_trusted_check_message(
+    cert_present: bool,
+    cert_trusted: bool,
+    trust_check_failed: bool,
+    trust_error: Option<&str>,
+) -> Option<String> {
+    if cert_trusted {
+        None
+    } else if trust_check_failed {
+        Some(format!(
+            "Could not verify certificate trust on this platform: {}. Retry diagnostics or check that the platform trust-check tool is available; do not reinstall the certificate based on this failure alone.",
+            trust_error.unwrap_or("unknown probe failure")
+        ))
+    } else if cert_present {
+        Some(
+            "Certificate exists but is not trusted on this platform. Complete the platform trust step."
+                .into(),
+        )
+    } else {
+        None
+    }
 }
 
 #[tauri::command]
@@ -342,12 +414,20 @@ fn diagnose_certificate_setup_impl() -> Result<SetupDiagnostic, String> {
     } else {
         None
     };
-    let cert_trusted = if cert_present {
-        is_cert_trusted_on_platform(storage.root_cert_path(), platform)
+    let (cert_trusted, trust_check_failed, trust_error) = if cert_present {
+        let trust =
+            aiproxy_tls_manager::probe_cert_trust_on_platform(storage.root_cert_path(), platform);
+        log_certificate_trust_probe_failure(storage.root_cert_path(), &trust);
+        let diagnostic = trust.diagnostic();
+        (
+            diagnostic.trusted,
+            diagnostic.trust_check_failed,
+            diagnostic.trust_error,
+        )
     } else {
-        false
+        (false, false, None)
     };
-    let adb_available = resolve_adb_path().is_ok();
+    let adb_available = Adb::discover().is_ok();
     let hdc_available = resolve_hdc_path().is_ok();
     let ios_simulator_tooling = ios_simctl_available();
 
@@ -364,13 +444,12 @@ fn diagnose_certificate_setup_impl() -> Result<SetupDiagnostic, String> {
     checks.push(DiagnosticCheck {
         key: "cert_trusted".into(),
         ok: cert_trusted,
-        message: if cert_trusted {
-            None
-        } else if cert_present {
-            Some("Certificate exists but is not trusted on this platform. Complete the platform trust step.".into())
-        } else {
-            None
-        },
+        message: cert_trusted_check_message(
+            cert_present,
+            cert_trusted,
+            trust_check_failed,
+            trust_error.as_deref(),
+        ),
     });
     checks.push(DiagnosticCheck {
         key: "adb".into(),
@@ -412,6 +491,8 @@ fn diagnose_certificate_setup_impl() -> Result<SetupDiagnostic, String> {
         cert_present,
         cert_path,
         cert_trusted,
+        trust_check_failed,
+        trust_error,
         adb_available,
         hdc_available,
         ios_simulator_tooling,
@@ -441,12 +522,18 @@ pub(crate) async fn generate_root_certificate_impl(
     input: GenerateRootCertificateInput,
     state: Arc<AppState>,
 ) -> Result<CertificateStateSnapshot, String> {
+    // Only other CA mutations must wait for slow platform trust commands.
+    let _certificate_guard = state.certificate_op_lock().lock().await;
     let storage = CertStorage::resolve()
         .map_err(|e| app_error(ERR_INTERNAL, format!("failed to resolve cert storage: {e}")))?;
 
     // If already exists and not forcing regeneration, return existing status
     if storage.root_cert_exists() && !input.force_regenerate.unwrap_or(false) {
-        return get_certificate_status_impl(state);
+        let probe_state = Arc::clone(&state);
+        return run_blocking_command("existing_certificate_status", move || {
+            get_certificate_status_impl(probe_state)
+        })
+        .await;
     }
 
     // Forced rotation: revoke the OLD CA's system trust BEFORE its files are
@@ -483,37 +570,34 @@ pub(crate) async fn generate_root_certificate_impl(
         );
     }
 
-    // Generate new root CA
-    let root_ca = RootCaPair::generate()
-        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to generate root CA: {e}")))?;
-
-    storage
-        .save_root_cert(root_ca.cert_pem(), root_ca.key_pem())
-        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to save root CA: {e}")))?;
-
-    // Create server config for MITM
-    let h2 = true; // default on for cert generation; actual runtime setting used at proxy start
-    let alpn = if h2 {
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    } else {
-        vec![b"http/1.1".to_vec()]
+    // Protect file replacement and the listener rebuild as a single operation.
+    let guard = state.proxy_op_lock().lock().await;
+    let h2 = state.read_status().http2_enabled;
+    let tls_manager = run_blocking_command("generate_root_certificate_files", move || {
+        generate_tls_manager(storage, h2)
+    })
+    .await;
+    let tls_manager = match tls_manager {
+        Ok(manager) => manager,
+        Err(error) => {
+            // A partial write can retire the old signing material even if
+            // the replacement failed. No new handshakes should use it.
+            state.clear_tls_manager();
+            let status = state.read_status();
+            if status.running && status.ssl_enabled {
+                super::proxy::stop_proxy_locked(
+                    &state,
+                    status
+                        .active_workspace_id
+                        .unwrap_or_else(|| "default".to_string()),
+                    "certificate_generation_failed",
+                    &guard,
+                )
+                .await;
+            }
+            return Err(error);
+        }
     };
-    let server_config = root_ca
-        .create_server_config(&storage, Some(alpn))
-        .map_err(|e| {
-            app_error(
-                ERR_INTERNAL,
-                format!("failed to create TLS server config: {e}"),
-            )
-        })?;
-
-    // Store TlsManager in AppState
-    let tls_manager = Arc::new(TlsManager {
-        root_ca,
-        storage: Arc::new(storage),
-        server_config,
-        http2_enabled: h2,
-    });
 
     // M8 + Finding #1: a root-CA rotation must invalidate certs the running
     // proxy can still serve. Two layers:
@@ -535,33 +619,45 @@ pub(crate) async fn generate_root_certificate_impl(
 
     state.set_tls_manager(tls_manager);
 
-    if state.read_status().running {
-        if let Err(error) = super::proxy::restart_proxy_if_running(Arc::clone(&state)).await {
-            tracing::error!(
-                component = "desktop.commands",
-                event = "restart_proxy_after_root_rotation_failed",
-                error = %error,
-                "restart_proxy_after_root_rotation_failed"
-            );
-            return Err(error);
-        }
+    if let Err(error) = super::proxy::restart_proxy_locked(&state, None, &guard).await {
+        tracing::error!(
+            component = "desktop.commands",
+            event = "restart_proxy_after_root_rotation_failed",
+            error = %error,
+            "restart_proxy_after_root_rotation_failed"
+        );
+        return Err(error);
     }
 
-    let status = get_certificate_status_impl(state)?;
+    drop(guard);
+    let probe_state = Arc::clone(&state);
+    let status = run_blocking_command("generated_certificate_status", move || {
+        get_certificate_status_impl(probe_state)
+    })
+    .await?;
 
     #[cfg(target_os = "macos")]
-    if let Some(cert_path) = status.cert_path.as_deref() {
-        if let Err(error) = open_certificate_file(cert_path) {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "generate_root_certificate_auto_open_failed",
-                error = %error,
-                "generate_root_certificate_auto_open_failed"
-            );
-        }
+    if let Some(cert_path) = status.cert_path.as_deref()
+        && let Err(error) = open_certificate_file(cert_path)
+    {
+        tracing::warn!(
+            component = "desktop.commands",
+            event = "generate_root_certificate_auto_open_failed",
+            error = %error,
+            "generate_root_certificate_auto_open_failed"
+        );
     }
 
     Ok(status)
+}
+
+fn generate_tls_manager(storage: CertStorage, h2: bool) -> Result<Arc<TlsManager>, String> {
+    let root_ca = RootCaPair::generate()
+        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to generate root CA: {e}")))?;
+    storage
+        .save_root_cert(root_ca.cert_pem(), root_ca.key_pem())
+        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to save root CA: {e}")))?;
+    build_tls_manager(storage, root_ca, h2)
 }
 
 /// Remove the root CA end-to-end: revoke system trust, delete the files,
@@ -587,6 +683,7 @@ pub(crate) async fn generate_root_certificate_impl(
 pub(crate) async fn remove_certificate_trust_impl(
     state: Arc<AppState>,
 ) -> Result<RemoveCertificateTrustOutput, String> {
+    let _certificate_guard = state.certificate_op_lock().lock().await;
     let storage = CertStorage::resolve()
         .map_err(|e| app_error(ERR_INTERNAL, format!("failed to resolve cert storage: {e}")))?;
 
@@ -594,7 +691,7 @@ pub(crate) async fn remove_certificate_trust_impl(
     // update-ca-* subprocesses — offload so the IPC worker is not parked.
     // Requires the cert file to identify the target on every platform; when
     // the files are missing, skip revocation but keep cleaning runtime state.
-    let trust_removal = if storage.root_cert_exists() {
+    let trust_removal = if storage.root_cert_path().is_file() {
         let cert_path = storage.root_cert_path().to_path_buf();
         let report = run_blocking_command("remove_certificate_trust_revoke", move || {
             Ok(remove_cert_trust_on_platform(&cert_path, detect_platform()))
@@ -619,36 +716,58 @@ pub(crate) async fn remove_certificate_trust_impl(
         TrustRemovalReport::default()
     };
 
+    retire_certificate(&state, storage, trust_removal).await
+}
+
+async fn retire_certificate(
+    state: &Arc<AppState>,
+    storage: CertStorage,
+    trust_removal: TrustRemovalReport,
+) -> Result<RemoveCertificateTrustOutput, String> {
+    let guard = state.proxy_op_lock().lock().await;
     // (2) Flush cached leaf certs (shared via Arc with any in-flight clones),
     // delete the root CA files, drop the manager.
     if let Some(previous) = state.read_tls_manager() {
         previous.storage.clear_host_cache();
     }
-    storage
-        .remove_root_cert()
-        .map_err(|e| app_error(ERR_INTERNAL, format!("failed to remove root CA files: {e}")))?;
+    // Removal can fail after deleting the private key. Retire the signer,
+    // disable SSL and finish recovery before reporting a partial failure.
+    let file_removal_error = run_blocking_command("remove_certificate_files", move || {
+        storage
+            .remove_root_cert()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .err();
     state.clear_tls_manager();
 
     // (3) Demote the workspace to HTTP-only. In-memory manager first, then
     // the DB row; a DB failure only warns (M9 degraded semantics — the
     // removal itself is done and must not roll back).
+    // Serialize with update_workspace_impl's snapshot publication. Release
+    // this guard before calling disable_system_proxy_impl, which takes it too.
+    let workspace_guard = state.system_proxy_op_lock().lock().await;
     let workspace_id = state
         .read_status()
         .active_workspace_id
         .clone()
         .unwrap_or_else(|| "default".to_string());
-    if let Err(error) = state.read_workspace_manager().update(
-        &workspace_id,
-        None,
-        None,
-        Some(false),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    ) {
+    let manager = state.read_workspace_manager();
+    if let Err(error) = manager
+        .prepare_update(
+            &workspace_id,
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .and_then(|workspace| manager.restore(&workspace))
+    {
         tracing::warn!(
             component = "desktop.commands",
             event = "remove_certificate_trust_workspace_update_failed",
@@ -657,7 +776,7 @@ pub(crate) async fn remove_certificate_trust_impl(
         );
     }
     let mut workspace_persist_warning = None;
-    let state_for_persist = Arc::clone(&state);
+    let state_for_persist = Arc::clone(state);
     let persist_workspace_id = workspace_id.clone();
     if let Err(error) = run_blocking_command("remove_certificate_trust_persist", move || {
         let conn = state_for_persist.lock_db_for_ipc()?;
@@ -670,12 +789,14 @@ pub(crate) async fn remove_certificate_trust_impl(
             component = "desktop.commands",
             event = "remove_certificate_trust_persist_failed",
             error = %error,
-            "remove_certificate_trust_persist_failed: cert removed but ssl_enabled was NOT persisted; UI is degraded"
+            "remove_certificate_trust_persist_failed: the SSL preference was not persisted"
         );
         workspace_persist_warning = Some(format!(
-            "The certificate was removed and SSL was disabled in memory, but the workspace setting could not be saved: {error}. After restarting AIProxy, SSL interception may be re-enabled without a valid certificate; turn SSL off again if needed."
+            "The workspace SSL preference could not be saved during certificate cleanup: {error}. After restarting AIProxy, check that SSL interception is off before starting capture."
         ));
     }
+
+    drop(workspace_guard);
 
     // (4) Hand the system proxy back while the proxy is still running, so the
     // restart below sees system_proxy_enabled=false and does not re-apply it.
@@ -687,7 +808,7 @@ pub(crate) async fn remove_certificate_trust_impl(
     // with a manual-disable hint), not just logged.
     let mut system_proxy_handback_error: Option<String> = None;
     if state.read_status().system_proxy_enabled {
-        match super::proxy::disable_system_proxy_impl(Arc::clone(&state)).await {
+        match super::proxy::disable_system_proxy_impl(Arc::clone(state)).await {
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(
@@ -703,21 +824,37 @@ pub(crate) async fn remove_certificate_trust_impl(
 
     // (5) Restart a running proxy HTTP-only — it holds an Arc to the deleted
     // TLS manager and cannot serve interception without the root CA anyway.
-    if state.read_status().running {
-        if let Err(error) =
-            super::proxy::restart_proxy_with_ssl_override(Arc::clone(&state), Some(false)).await
-        {
-            tracing::error!(
-                component = "desktop.commands",
-                event = "restart_proxy_after_cert_removal_failed",
-                error = %error,
-                "restart_proxy_after_cert_removal_failed"
-            );
-            return Err(error);
-        }
+    let restart_error = super::proxy::restart_proxy_locked(state, Some(false), &guard)
+        .await
+        .err();
+    if let Some(error) = &restart_error {
+        tracing::error!(
+            component = "desktop.commands",
+            event = "restart_proxy_after_cert_removal_failed",
+            error = %error,
+            "restart_proxy_after_cert_removal_failed"
+        );
     }
-
-    let status = get_certificate_status_impl(state)?;
+    if file_removal_error.is_some() || restart_error.is_some() {
+        let message = if file_removal_error.is_some() {
+            "Root certificate cleanup was incomplete. Check the certificate files and retry removal."
+        } else {
+            "Root certificate files were removed, but restarting the proxy without SSL failed."
+        };
+        return Err(app_error_with_details(
+            ERR_INTERNAL,
+            message,
+            serde_json::json!({
+                "fileRemovalError": file_removal_error,
+                "restartError": restart_error,
+                "trustRemoval": trust_removal,
+                "systemProxyHandbackError": system_proxy_handback_error,
+                "workspacePersistWarning": workspace_persist_warning,
+            }),
+        ));
+    }
+    let status = build_certificate_state_snapshot(None, None, detect_platform(), None);
+    state.update_cert_status(status.clone());
     Ok(RemoveCertificateTrustOutput {
         status,
         trust_removal,
@@ -778,7 +915,22 @@ pub(crate) fn launch_certificate_installer_impl(state: Arc<AppState>) -> Result<
 }
 
 fn list_android_adb_devices_impl() -> Result<Vec<AndroidAdbDevice>, String> {
-    read_adb_devices()
+    let adb = Adb::discover().map_err(map_adb_error)?;
+    adb.list_devices().map_err(map_adb_error)
+}
+
+fn map_adb_error(error: AdbError) -> String {
+    let message = error.to_string();
+    match error {
+        AdbError::ProxyPermissionDenied {
+            serial,
+            shell_command,
+            output,
+        } => adb_proxy_permission_denied_error(&serial, &shell_command, &output),
+        AdbError::Spawn(cause) => app_error(ERR_INTERNAL, format!("failed to run adb: {cause}")),
+        AdbError::InvalidInput(message) => app_error(ERR_INVALID_INPUT, message),
+        _ => app_error(ERR_INTERNAL, message),
+    }
 }
 
 fn install_android_certificate_via_adb_impl(
@@ -802,124 +954,29 @@ fn install_android_certificate_via_adb_impl(
         )
     })?;
 
-    let device_serial = resolve_adb_target_device(input.device_serial.as_deref())?;
-    // Push as `.crt` (not `.cer`) and nudge MediaStore afterward. Android's
-    // "Install from storage" file picker reads from MediaStore, which a raw
-    // `adb push` does NOT refresh, and OEM cert pickers recognize `.crt` far
-    // more reliably than `.cer`. Both come for free on the browser-download
-    // path (http://<ip>:<port>/aiproxy-ca.crt) via the download manager, which
-    // is why that route installs cleanly while a raw push ended up invisible
-    // or "unable to install". Match that route's filename exactly.
-    let remote_path = "/sdcard/Download/aiproxy-ca.crt";
-
-    let adb = resolve_adb_path()?;
-    let push_output = std::process::Command::new(&adb)
-        .args(["-s", &device_serial, "push"])
-        .arg(storage.root_cert_install_path())
-        .arg(remote_path)
-        .no_window()
-        .output()
-        .map_err(adb_spawn_error)?;
-
-    if !push_output.status.success() {
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Failed to push certificate to Android device: {}",
-                format_command_output(&push_output)
-            ),
-        ));
-    }
-
-    // Best-effort: ask MediaStore to index the freshly pushed file so the
-    // "Install from storage" picker lists it. The broadcast is honored on
-    // Android <= 10 and silently ignored on some 11+ builds, so failure here
-    // is non-fatal — the file is still on disk and reachable manually. Never
-    // block the install flow on this.
-    let scan_uri = format!("file://{remote_path}");
-    match std::process::Command::new(&adb)
-        .args([
-            "-s",
-            &device_serial,
-            "shell",
-            "am",
-            "broadcast",
-            "-a",
-            "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-            "-d",
-            &scan_uri,
-        ])
-        .no_window()
-        .output()
-    {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "android_media_scan_non_success",
-                device_serial = %device_serial,
-                output = %format_command_output(&output),
-                "media scan broadcast reported non-success; the pushed file may not appear in the Install-from-storage picker"
-            );
-        }
-        Err(error) => {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "android_media_scan_spawn_failed",
-                device_serial = %device_serial,
-                error = %error,
-                "media scan broadcast failed to spawn; the pushed file may not appear in the Install-from-storage picker"
-            );
-        }
-    }
-
-    let launch_output = std::process::Command::new(&adb)
-        .args([
-            "-s",
-            &device_serial,
-            "shell",
-            "am",
-            "start",
-            "-a",
-            "android.settings.SECURITY_SETTINGS",
-        ])
-        .no_window()
-        .output()
-        .map_err(adb_spawn_error)?;
-
-    if !launch_output.status.success() {
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Failed to open Android Security settings: {}",
-                format_command_output(&launch_output)
-            ),
-        ));
-    }
-
-    let launch_text = format_command_output(&launch_output);
-    if launch_text.contains("Error:") {
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Android reported an error while opening Security settings: {}",
-                launch_text
-            ),
-        ));
-    }
+    let adb = Adb::discover().map_err(map_adb_error)?;
+    let device_serial = adb
+        .resolve_device(input.device_serial.as_deref())
+        .map_err(map_adb_error)?;
+    // The shared action pushes the installable copy as `.crt`, nudges
+    // MediaStore, then opens Android's Security settings for confirmation.
+    let local_cert = storage.root_cert_install_path();
+    let report = adb
+        .install_certificate(&device_serial, local_cert)
+        .map_err(map_adb_error)?;
 
     tracing::info!(
         component = "desktop.commands",
         event = "install_android_certificate_via_adb_succeeded",
         device_serial = %device_serial,
-        remote_path = %remote_path,
+        remote_path = %report.remote_path,
         "install_android_certificate_via_adb_succeeded"
     );
 
     Ok(AndroidAdbInstallResult {
         success: true,
         device_serial,
-        remote_path: remote_path.to_string(),
+        remote_path: report.remote_path,
     })
 }
 
@@ -976,58 +1033,17 @@ fn install_ios_certificate_via_simulator_impl(
     })
 }
 
-/// Validates a proxy host before it is spliced into an `adb shell` command.
-///
-/// `adb -s <serial> shell <args...>` joins its arguments into one shell string
-/// on the device side, so shell metacharacters inside the host would run as
-/// device-side commands. Only hostname / IPv4 / IPv6 characters are accepted
-/// as defense-in-depth; the frontend input is already restricted.
-fn is_safe_proxy_host(host: &str) -> bool {
-    // Accept bracketed IPv6 literals (`[::1]`) by validating the inner text;
-    // an unbalanced bracket fails the whitelist below because `[` / `]` are
-    // not in the allowed set for the unstripped form.
-    let inner = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-
-    let mut bytes = inner.bytes();
-    match bytes.next() {
-        // Hostnames / IPv4 start with an alphanumeric, IPv6 literals with a
-        // hex digit or `:` (bracketed `[::1]` strips to `::1`). A leading `-`
-        // or `.` stays rejected so the value can never look like a flag.
-        Some(first) if first.is_ascii_alphanumeric() || first == b':' => {}
-        _ => return false,
-    }
-
-    !inner.is_empty()
-        && inner.len() <= 253
-        && inner.bytes().all(|byte| {
-            matches!(
-                byte,
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b':'
-            )
-        })
-}
-
 fn set_android_proxy_via_adb_impl(
     input: SetAndroidProxyViaAdbInput,
 ) -> Result<AndroidAdbProxyResult, String> {
-    let host = input.host.trim();
-    if !is_safe_proxy_host(host) {
-        return Err(app_error(
-            ERR_INVALID_INPUT,
-            format!("Invalid Android proxy host `{host}`: expected a hostname or IP address."),
-        ));
-    }
-
-    let device_serial = resolve_adb_target_device(input.device_serial.as_deref())?;
-    let proxy_address = format!("{host}:{}", input.port);
-
-    run_adb_shell_command(
-        &device_serial,
-        &["settings", "put", "global", "http_proxy", &proxy_address],
-    )?;
+    let host = validate_proxy_host(&input.host).map_err(map_adb_error)?;
+    let adb = Adb::discover().map_err(map_adb_error)?;
+    let device_serial = adb
+        .resolve_device(input.device_serial.as_deref())
+        .map_err(map_adb_error)?;
+    let proxy_address = adb
+        .set_proxy(&device_serial, host, input.port)
+        .map_err(map_adb_error)?;
 
     tracing::info!(
         component = "desktop.commands",
@@ -1047,12 +1063,11 @@ fn set_android_proxy_via_adb_impl(
 fn clear_android_proxy_via_adb_impl(
     input: ClearAndroidProxyViaAdbInput,
 ) -> Result<AndroidAdbProxyResult, String> {
-    let device_serial = resolve_adb_target_device(input.device_serial.as_deref())?;
-
-    run_adb_shell_command(
-        &device_serial,
-        &["settings", "put", "global", "http_proxy", ":0"],
-    )?;
+    let adb = Adb::discover().map_err(map_adb_error)?;
+    let device_serial = adb
+        .resolve_device(input.device_serial.as_deref())
+        .map_err(map_adb_error)?;
+    adb.clear_proxy(&device_serial).map_err(map_adb_error)?;
 
     tracing::info!(
         component = "desktop.commands",
@@ -1148,16 +1163,16 @@ fn install_harmony_certificate_via_hdc_impl(
         .no_window()
         .output();
 
-    if let Ok(output) = &launch_output {
-        if !output.status.success() {
-            tracing::warn!(
-                component = "desktop.commands",
-                event = "install_harmony_open_settings_failed",
-                device_serial = %device_serial,
-                output = %format_command_output(output),
-                "opening HarmonyOS settings failed; user must open it manually"
-            );
-        }
+    if let Ok(output) = &launch_output
+        && !output.status.success()
+    {
+        tracing::warn!(
+            component = "desktop.commands",
+            event = "install_harmony_open_settings_failed",
+            device_serial = %device_serial,
+            output = %format_command_output(output),
+            "opening HarmonyOS settings failed; user must open it manually"
+        );
     }
 
     tracing::info!(
@@ -1230,80 +1245,6 @@ fn open_certificate_file(cert_path: &str) -> Result<(), String> {
             "Certificate launcher is not supported on this platform.",
         ))
     }
-}
-
-fn read_adb_devices() -> Result<Vec<AndroidAdbDevice>, String> {
-    let adb = resolve_adb_path()?;
-    let output = std::process::Command::new(&adb)
-        .args(["devices", "-l"])
-        .no_window()
-        .output()
-        .map_err(adb_spawn_error)?;
-
-    if !output.status.success() {
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Failed to query adb devices: {}",
-                format_command_output(&output)
-            ),
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut devices = Vec::new();
-
-    for line in stdout.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let mut parts = trimmed.split_whitespace();
-        let serial = parts.next().unwrap_or_default();
-        let state = parts.next().unwrap_or_default();
-
-        if serial.is_empty() || state.is_empty() {
-            continue;
-        }
-
-        let mut model = None;
-        let mut product = None;
-        let mut device = None;
-        let mut transport_id = None;
-
-        for segment in parts {
-            if let Some(value) = segment.strip_prefix("model:") {
-                model = Some(value.replace('_', " "));
-                continue;
-            }
-
-            if let Some(value) = segment.strip_prefix("product:") {
-                product = Some(value.to_string());
-                continue;
-            }
-
-            if let Some(value) = segment.strip_prefix("device:") {
-                device = Some(value.to_string());
-                continue;
-            }
-
-            if let Some(value) = segment.strip_prefix("transport_id:") {
-                transport_id = Some(value.to_string());
-            }
-        }
-
-        devices.push(AndroidAdbDevice {
-            serial: serial.to_string(),
-            state: state.to_string(),
-            model,
-            product,
-            device,
-            transport_id,
-        });
-    }
-
-    Ok(devices)
 }
 
 /// Parse `hdc list targets -v` output into HarmonyOS devices.
@@ -1541,78 +1482,6 @@ fn read_ios_simulators() -> Result<Vec<IosSimulatorDevice>, String> {
     }
 }
 
-fn resolve_adb_target_device(requested_serial: Option<&str>) -> Result<String, String> {
-    let devices = read_adb_devices()?;
-    let ready_devices = devices
-        .iter()
-        .filter(|device| device.state == "device")
-        .collect::<Vec<_>>();
-
-    if let Some(requested_serial) = requested_serial {
-        let Some(device) = devices
-            .iter()
-            .find(|device| device.serial == requested_serial)
-        else {
-            return Err(app_error(
-                ERR_INVALID_INPUT,
-                format!(
-                    "Android device `{requested_serial}` was not found in adb devices. Refresh the device list and try again."
-                ),
-            ));
-        };
-
-        if device.state != "device" {
-            return Err(app_error(
-                ERR_INVALID_INPUT,
-                format!(
-                    "Android device `{requested_serial}` is in `{}` state. Unlock the phone, accept the USB debugging prompt if shown, then try again.",
-                    device.state
-                ),
-            ));
-        }
-
-        return Ok(device.serial.clone());
-    }
-
-    if ready_devices.is_empty() {
-        let unavailable_devices = devices
-            .iter()
-            .map(|device| format!("{} ({})", device.serial, device.state))
-            .collect::<Vec<_>>();
-
-        if unavailable_devices.is_empty() {
-            return Err(app_error(
-                ERR_INVALID_INPUT,
-                "No Android device found via adb. Connect one device and enable USB debugging, then try again.",
-            ));
-        }
-
-        return Err(app_error(
-            ERR_INVALID_INPUT,
-            format!(
-                "No ready Android device found via adb. Current device states: {}. Unlock the phone, accept the USB debugging prompt if shown, then try again.",
-                unavailable_devices.join(", ")
-            ),
-        ));
-    }
-
-    if ready_devices.len() > 1 {
-        return Err(app_error(
-            ERR_INVALID_INPUT,
-            format!(
-                "Multiple ready Android devices are connected via adb ({}). Choose one device in the Certificates page, then try again.",
-                ready_devices
-                    .iter()
-                    .map(|device| device.serial.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ));
-    }
-
-    Ok(ready_devices[0].serial.clone())
-}
-
 fn resolve_ios_simulator(requested_udid: Option<&str>) -> Result<IosSimulatorDevice, String> {
     let simulators = read_ios_simulators()?;
 
@@ -1731,61 +1600,6 @@ fn resolve_harmony_target_device(requested_serial: Option<&str>) -> Result<Strin
     Ok(ready_devices[0].serial.clone())
 }
 
-fn resolve_adb_path() -> Result<std::path::PathBuf, String> {
-    // 1. Try bare "adb" from PATH
-    if let Ok(output) = std::process::Command::new("adb")
-        .arg("--version")
-        .no_window()
-        .output()
-    {
-        if output.status.success() {
-            return Ok(std::path::PathBuf::from("adb"));
-        }
-    }
-
-    // 2. Check ANDROID_HOME / ANDROID_SDK_ROOT
-    for env_var in &["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Ok(sdk_dir) = std::env::var(env_var) {
-            let adb = std::path::Path::new(&sdk_dir)
-                .join("platform-tools")
-                .join("adb");
-            if adb.exists() {
-                return Ok(adb);
-            }
-        }
-    }
-
-    // 3. Check common install locations per platform
-    if let Some(home) = dirs::home_dir() {
-        let candidates: Vec<std::path::PathBuf> = if cfg!(target_os = "macos") {
-            vec![home.join("Library/Android/sdk/platform-tools/adb")]
-        } else if cfg!(target_os = "linux") {
-            vec![
-                home.join("Android/Sdk/platform-tools/adb"),
-                home.join(".android/sdk/platform-tools/adb"),
-            ]
-        } else {
-            vec![]
-        };
-
-        for adb in candidates {
-            if adb.exists() {
-                return Ok(adb);
-            }
-        }
-    }
-
-    Err(app_error(ERR_INTERNAL, "adb was not found. Install Android Platform Tools (https://developer.android.com/tools/releases/platform-tools) and ensure `adb` is on PATH or ANDROID_HOME is set."))
-}
-
-fn adb_spawn_error(error: std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        return app_error(ERR_INTERNAL, "adb was not found in PATH. Install Android Platform Tools and make sure the `adb` command is available.");
-    }
-
-    app_error(ERR_INTERNAL, format!("failed to run adb: {error}"))
-}
-
 fn xcrun_spawn_error(error: std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::NotFound {
         return app_error(ERR_INTERNAL, "xcrun was not found in PATH. Install Xcode Command Line Tools and make sure the `xcrun` command is available.");
@@ -1805,10 +1619,9 @@ fn resolve_hdc_path() -> Result<std::path::PathBuf, String> {
         .arg("-v")
         .no_window()
         .output()
+        && output.status.success()
     {
-        if output.status.success() {
-            return Ok(std::path::PathBuf::from("hdc"));
-        }
+        return Ok(std::path::PathBuf::from("hdc"));
     }
 
     // 2. Check HDC_PATH. On Windows, also read persisted User/Machine
@@ -2039,20 +1852,11 @@ fn hdc_spawn_error(error: std::io::Error) -> String {
     app_error(ERR_INTERNAL, format!("failed to run hdc: {error}"))
 }
 
-/// Some vendor ROMs withhold `WRITE_SECURE_SETTINGS` from the adb shell. The
-/// exact wording varies across Android versions/OEMs, but `settings put` then
-/// exits with a Java `SecurityException` that names the missing permission.
-fn is_adb_settings_permission_denied(output_text: &str) -> bool {
-    output_text.contains("WRITE_SECURE_SETTINGS")
-        || (output_text.contains("SecurityException") && output_text.contains("Permission denial"))
-}
-
 fn adb_proxy_permission_denied_error(
     device_serial: &str,
-    shell_args: &[&str],
+    shell_command: &str,
     output_text: &str,
 ) -> String {
-    let shell_command = shell_args.join(" ");
     tracing::warn!(
         component = "desktop.commands",
         event = "adb_proxy_permission_denied",
@@ -2068,62 +1872,6 @@ fn adb_proxy_permission_denied_error(
             "Android device `{device_serial}` denied `adb shell {shell_command}`: the adb shell lacks android.permission.WRITE_SECURE_SETTINGS. Enable the device's USB-debugging security option that allows modifying system settings, or configure the HTTP proxy manually in the phone's Wi-Fi settings."
         ),
     )
-}
-
-fn run_adb_shell_command(device_serial: &str, shell_args: &[&str]) -> Result<(), String> {
-    let adb = resolve_adb_path()?;
-    let output = std::process::Command::new(&adb)
-        .args(["-s", device_serial, "shell"])
-        .args(shell_args)
-        .no_window()
-        .output()
-        .map_err(adb_spawn_error)?;
-
-    let output_text = format_command_output(&output);
-
-    if !output.status.success() {
-        if is_adb_settings_permission_denied(&output_text) {
-            return Err(adb_proxy_permission_denied_error(
-                device_serial,
-                shell_args,
-                &output_text,
-            ));
-        }
-
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Failed to run `adb shell {}` on Android device `{}`: {}",
-                shell_args.join(" "),
-                device_serial,
-                output_text
-            ),
-        ));
-    }
-
-    if output_text.contains("Exception occurred while executing")
-        || output_text.starts_with("Error:")
-    {
-        if is_adb_settings_permission_denied(&output_text) {
-            return Err(adb_proxy_permission_denied_error(
-                device_serial,
-                shell_args,
-                &output_text,
-            ));
-        }
-
-        return Err(app_error(
-            ERR_INTERNAL,
-            format!(
-                "Android rejected `adb shell {}` on `{}`: {}",
-                shell_args.join(" "),
-                device_serial,
-                output_text
-            ),
-        ));
-    }
-
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2196,7 +1944,14 @@ pub(super) fn try_load_tls_manager(http2_enabled: Option<bool>) -> Result<Arc<Tl
     let root_ca = RootCaPair::load_from_pem(&cert_pem, &key_pem)
         .map_err(|e| app_error(ERR_INTERNAL, format!("load root CA: {e}")))?;
 
-    let h2 = http2_enabled.unwrap_or(true);
+    build_tls_manager(storage, root_ca, http2_enabled.unwrap_or(true))
+}
+
+fn build_tls_manager(
+    storage: CertStorage,
+    root_ca: RootCaPair,
+    h2: bool,
+) -> Result<Arc<TlsManager>, String> {
     let alpn = if h2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
@@ -2222,65 +1977,62 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn is_safe_proxy_host_accepts_hostnames_and_ips() {
-        assert!(is_safe_proxy_host("192.168.1.10"));
-        assert!(is_safe_proxy_host("desktop.lan"));
-        assert!(is_safe_proxy_host("My-PC"));
-        assert!(is_safe_proxy_host("[::1]"));
-        assert!(is_safe_proxy_host("fe80::1"));
-    }
+    fn partial_certificate_removal_retires_the_signer_and_disables_ssl() {
+        tauri::async_runtime::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+            aiproxy_db::schema::run_migrations(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO workspaces (id, name, proxy_port, ssl_enabled, system_proxy_enabled,
+                 storage_path, created_at, updated_at) VALUES ('default', 'Test', 8888, 1, 0, '', '', '')",
+                [],
+            ).unwrap();
+            let body_store = Arc::new(aiproxy_db::body_store::BodyStore::new(
+                directory.path().join("bodies"),
+            ));
+            let state = Arc::new(AppState::new(
+                Arc::new(std::sync::Mutex::new(conn)),
+                body_store,
+            ));
+            let storage = CertStorage::in_directory(directory.path().join("certs"));
+            let signer =
+                build_tls_manager(storage.clone(), RootCaPair::generate().unwrap(), false).unwrap();
+            state.set_tls_manager(signer);
+            // A directory at the copy path reliably fails remove_file even as
+            // root. Use synthetic files and never access the OS trust store.
+            std::fs::create_dir_all(storage.root_cert_install_path()).unwrap();
+            std::fs::write(storage.root_key_path(), b"test").unwrap();
+            std::fs::write(storage.root_cert_path(), b"test").unwrap();
 
-    #[test]
-    fn is_safe_proxy_host_rejects_shell_metacharacters_and_garbage() {
-        // adb joins shell args on the device side, so each of these could
-        // otherwise smuggle device-side shell syntax.
-        assert!(!is_safe_proxy_host(""));
-        assert!(!is_safe_proxy_host("127.0.0.1; reboot"));
-        assert!(!is_safe_proxy_host("$(reboot)"));
-        assert!(!is_safe_proxy_host("`id`"));
-        assert!(!is_safe_proxy_host("host name"));
-        assert!(!is_safe_proxy_host("a\tb"));
-        assert!(!is_safe_proxy_host("[::1"));
-        assert!(!is_safe_proxy_host("-x"));
-        assert!(!is_safe_proxy_host(&"a".repeat(254)));
-    }
+            let result =
+                retire_certificate(&state, storage.clone(), TrustRemovalReport::default()).await;
 
-    #[test]
-    fn adb_settings_permission_denial_is_recognized() {
-        // Modern settings provider wording (the reported failure).
-        assert!(is_adb_settings_permission_denied(
-            "Exception occurred while executing 'put': java.lang.SecurityException: Permission denial, must have one of: [android.permission.WRITE_SECURE_SETTINGS]"
-        ));
-        // Older wording that only carries the permission constant.
-        assert!(is_adb_settings_permission_denied(
-            "Security exception: Permission denial: writing to settings requires:android.permission.WRITE_SECURE_SETTINGS"
-        ));
-        // A generic SecurityException without the settings permission wording.
-        assert!(is_adb_settings_permission_denied(
-            "java.lang.SecurityException: Permission denial"
-        ));
-    }
-
-    #[test]
-    fn adb_settings_permission_denial_ignores_unrelated_failures() {
-        assert!(!is_adb_settings_permission_denied("error: device offline"));
-        assert!(!is_adb_settings_permission_denied(
-            "Exception occurred while executing 'put': java.lang.IllegalArgumentException: bad value"
-        ));
-        assert!(!is_adb_settings_permission_denied("no output"));
+            let error: serde_json::Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+            assert!(error["details"]["fileRemovalError"].is_string());
+            assert!(!storage.root_key_path().exists());
+            assert!(state.read_tls_manager().is_none());
+            assert!(
+                !state
+                    .read_workspace_manager()
+                    .load("default")
+                    .unwrap()
+                    .ssl_enabled
+            );
+            let db = state.lock_db_for_ipc().unwrap();
+            assert!(
+                !aiproxy_db::workspaces::load_workspace(&db, "default")
+                    .unwrap()
+                    .unwrap()
+                    .ssl_enabled
+            );
+        });
     }
 
     #[test]
     fn adb_proxy_permission_denied_error_uses_dedicated_code() {
         let error = adb_proxy_permission_denied_error(
             "BASG7HHM5XAY7HXG",
-            &[
-                "settings",
-                "put",
-                "global",
-                "http_proxy",
-                "192.168.0.107:8888",
-            ],
+            "settings put global http_proxy 192.168.0.107:8888",
             "java.lang.SecurityException: Permission denial ... WRITE_SECURE_SETTINGS",
         );
         let parsed: serde_json::Value = serde_json::from_str(&error).expect("valid JSON error");
@@ -2406,5 +2158,104 @@ mod tests {
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].serial, "127.0.0.1:5555");
         assert_eq!(devices[0].state, "Connected");
+    }
+
+    // O-2: the desktop certificate status must surface a failed platform trust
+    // probe as `trustCheckFailed` + reason, never as an explicit "not trusted".
+    #[test]
+    fn certificate_snapshot_unknown_trust_probe_sets_check_failed_and_reason() {
+        let unknown = aiproxy_tls_manager::TrustStatus::Unknown(
+            aiproxy_tls_manager::TrustProbeError::command_failed(
+                "powershell trust check",
+                "exit code Some(5): access denied",
+            ),
+        );
+        let snapshot = build_certificate_state_snapshot(
+            Some("cert.pem".into()),
+            Some("AA:BB".into()),
+            aiproxy_tls_manager::Platform::Windows,
+            Some(&unknown),
+        );
+        assert!(!snapshot.trusted);
+        assert!(snapshot.trust_check_failed);
+        assert_eq!(
+            snapshot.trust_error.as_deref(),
+            Some("powershell trust check: exit code Some(5): access denied")
+        );
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["trusted"], false);
+        assert_eq!(json["trustCheckFailed"], true);
+        assert_eq!(
+            json["trustError"],
+            "powershell trust check: exit code Some(5): access denied"
+        );
+    }
+
+    #[test]
+    fn certificate_snapshot_definitive_states_serialize_without_failure_fields() {
+        let trusted = build_certificate_state_snapshot(
+            Some("cert.pem".into()),
+            Some("AA:BB".into()),
+            aiproxy_tls_manager::Platform::Linux,
+            Some(&aiproxy_tls_manager::TrustStatus::Trusted),
+        );
+        assert!(trusted.trusted && !trusted.trust_check_failed);
+        assert!(trusted.trust_error.is_none());
+
+        let not_trusted = build_certificate_state_snapshot(
+            Some("cert.pem".into()),
+            Some("AA:BB".into()),
+            aiproxy_tls_manager::Platform::Linux,
+            Some(&aiproxy_tls_manager::TrustStatus::NotTrusted),
+        );
+        assert!(!not_trusted.trusted && !not_trusted.trust_check_failed);
+        assert!(not_trusted.trust_error.is_none());
+        let json = serde_json::to_value(&not_trusted).unwrap();
+        assert_eq!(json["trusted"], false);
+        assert_eq!(json["trustCheckFailed"], false);
+        assert!(json.get("trustError").is_none());
+
+        // No certificate at all: definitively not present, no probe failure.
+        let missing = build_certificate_state_snapshot(
+            None,
+            None,
+            aiproxy_tls_manager::Platform::Linux,
+            None,
+        );
+        assert!(!missing.trusted && !missing.trust_check_failed);
+        assert!(missing.trust_error.is_none());
+    }
+
+    #[test]
+    fn cert_trusted_check_message_for_unknown_does_not_claim_untrusted() {
+        let unknown_message = cert_trusted_check_message(
+            true,
+            false,
+            true,
+            Some("powershell trust check: exit code Some(5): access denied"),
+        )
+        .expect("unknown probe must produce a diagnostic message");
+        assert!(
+            unknown_message.contains("Could not verify certificate trust"),
+            "got: {unknown_message}"
+        );
+        assert!(unknown_message.contains("access denied"));
+        assert!(
+            !unknown_message.contains("is not trusted"),
+            "unknown must not be described as definitely untrusted: {unknown_message}"
+        );
+        assert!(!unknown_message.contains("Complete the platform trust step"));
+        assert!(
+            unknown_message.contains("do not reinstall"),
+            "message should warn against unnecessary re-install: {unknown_message}"
+        );
+
+        let untrusted_message = cert_trusted_check_message(true, false, false, None)
+            .expect("definitive untrusted must keep the trust-step guidance");
+        assert!(untrusted_message.contains("is not trusted"));
+        assert!(untrusted_message.contains("Complete the platform trust step"));
+
+        assert!(cert_trusted_check_message(true, true, false, None).is_none());
+        assert!(cert_trusted_check_message(false, false, false, None).is_none());
     }
 }

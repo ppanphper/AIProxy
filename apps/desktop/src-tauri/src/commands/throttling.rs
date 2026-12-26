@@ -13,6 +13,8 @@ pub fn list_throttle_profiles(
     input: ListThrottleProfilesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ThrottleProfileData>, String> {
+    // Kept synchronous (P1-3 allowlist): merges the in-memory throttle profile
+    // list with three built-in presets; no DB or file access.
     if state
         .read_workspace_manager()
         .load(&input.workspace_id)
@@ -130,6 +132,8 @@ pub fn list_throttle_rules(
     input: ListThrottleRulesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ThrottleRuleData>, String> {
+    // Kept synchronous (P1-3 allowlist): filters the in-memory throttle rule
+    // list; no I/O.
     Ok(state
         .read_throttle_manager()
         .list_rules()
@@ -143,11 +147,14 @@ pub fn list_agent_throttle_endpoints(
     input: ListThrottleRulesInput,
     state: State<'_, Arc<AppState>>,
 ) -> Vec<AgentThrottleEndpointInfo> {
+    // Kept synchronous (P1-3 allowlist): maps the in-memory agent endpoint
+    // throttle rules; no I/O.
     agent_throttling::list_endpoints(&state, &input.workspace_id)
 }
 
 #[tauri::command]
 pub fn count_agent_throttle_endpoints(state: State<'_, Arc<AppState>>) -> usize {
+    // Kept synchronous (P1-3 allowlist): counts in-memory agent endpoints.
     state.read_throttle_manager().count_agent_endpoints()
 }
 
@@ -174,6 +181,8 @@ pub fn stop_agent_throttle_endpoints(
     input: StopAgentThrottleEndpointsInput,
     state: State<'_, Arc<AppState>>,
 ) -> usize {
+    // Kept synchronous (P1-3 allowlist): removes/expires in-memory agent
+    // endpoint throttle rules; no I/O.
     let (workspace_id, rule_id) = match &input {
         StopAgentThrottleEndpointsInput::Endpoint {
             workspace_id,
@@ -217,21 +226,17 @@ pub async fn save_throttle_rule(
             .list_profiles()
             .iter()
             .any(|profile| profile.id == input.profile_id)
-        {
-            if let Some(profile) = workspace_throttle_profiles(&state, &input.workspace_id)
+            && let Some(profile) = workspace_throttle_profiles(&state, &input.workspace_id)
                 .into_iter()
                 .find(|profile| profile.id == input.profile_id)
-            {
-                rules::save_throttle_profile(&conn_guard, &profile_row(&profile)).map_err(
-                    |error| {
-                        app_error(
-                            ERR_INTERNAL,
-                            format!("save built-in throttle profile: {error}"),
-                        )
-                    },
-                )?;
-                manager.save_profile(profile);
-            }
+        {
+            rules::save_throttle_profile(&conn_guard, &profile_row(&profile)).map_err(|error| {
+                app_error(
+                    ERR_INTERNAL,
+                    format!("save built-in throttle profile: {error}"),
+                )
+            })?;
+            manager.save_profile(profile);
         }
         let row = aiproxy_db::rules::ThrottleRuleRow {
             id: input.id.clone(),
@@ -300,33 +305,30 @@ pub(crate) async fn set_active_throttle_profile_impl(
     run_blocking_command("set_active_throttle_profile", move || {
         let conn_guard = state.lock_db_for_ipc()?;
         let manager = state.read_throttle_manager();
-        if let Some(id) = &input.profile_id {
-            if !manager
+        if let Some(id) = &input.profile_id
+            && !manager
                 .list_profiles()
                 .iter()
                 .any(|profile| profile.id == *id && profile.workspace_id == input.workspace_id)
-            {
-                let mut profile = workspace_throttle_profiles(&state, &input.workspace_id)
-                    .into_iter()
-                    .find(|profile| profile.id == *id)
-                    .ok_or_else(|| {
-                        app_error(
-                            "NOT_FOUND",
-                            "Throttle profile was not found in this workspace.",
-                        )
-                    })?;
-                profile.enabled = true;
-                rules::save_throttle_profile(&conn_guard, &profile_row(&profile)).map_err(
-                    |error| {
-                        app_error(
-                            ERR_INTERNAL,
-                            format!("activate built-in throttle profile: {error}"),
-                        )
-                    },
-                )?;
-                manager.save_profile(profile);
-                return Ok(());
-            }
+        {
+            let mut profile = workspace_throttle_profiles(&state, &input.workspace_id)
+                .into_iter()
+                .find(|profile| profile.id == *id)
+                .ok_or_else(|| {
+                    app_error(
+                        "NOT_FOUND",
+                        "Throttle profile was not found in this workspace.",
+                    )
+                })?;
+            profile.enabled = true;
+            rules::save_throttle_profile(&conn_guard, &profile_row(&profile)).map_err(|error| {
+                app_error(
+                    ERR_INTERNAL,
+                    format!("activate built-in throttle profile: {error}"),
+                )
+            })?;
+            manager.save_profile(profile);
+            return Ok(());
         }
         rules::set_active_throttle_profile(
             &conn_guard,
@@ -347,5 +349,6 @@ pub(crate) async fn set_active_throttle_profile_impl(
 
 #[tauri::command]
 pub fn get_throttle_runtime_stats(state: State<'_, Arc<AppState>>) -> ThrottleRuntimeStats {
+    // Kept synchronous (P1-3 allowlist): reads in-memory runtime counters.
     state.read_throttle_manager().runtime_stats()
 }

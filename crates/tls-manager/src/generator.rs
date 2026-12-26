@@ -1,10 +1,8 @@
 use std::sync::Arc;
 
 use chrono::Datelike;
-use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, Ia5String, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
-};
+use rcgen::string::Ia5String;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 
@@ -17,7 +15,6 @@ const ROOT_CA_CN: &str = "AIProxy Root CA";
 pub struct RootCaPair {
     cert_params: CertificateParams,
     key_pair: Arc<KeyPair>,
-    issuer_cert: Arc<Certificate>,
     cert_pem: String,
     key_pem: String,
     cert_der: Vec<u8>,
@@ -49,12 +46,11 @@ impl RootCaPair {
         params.not_after = rcgen::date_time_ymd(na_year, na_month, na_day);
 
         let key_pair = Arc::new(KeyPair::generate()?);
-        let cert = params.clone().self_signed(&key_pair)?;
+        let cert = params.clone().self_signed(key_pair.as_ref())?;
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
         let cert_der = cert.der().to_vec();
         let key_der = key_pair.serialize_der();
-        let issuer_cert = Arc::new(cert);
 
         let fingerprint = compute_fingerprint(&cert_der);
 
@@ -67,7 +63,6 @@ impl RootCaPair {
         Ok(Self {
             cert_params: params,
             key_pair,
-            issuer_cert,
             cert_pem,
             key_pem,
             cert_der,
@@ -79,26 +74,21 @@ impl RootCaPair {
     /// Load from existing PEM strings on disk.
     pub fn load_from_pem(cert_pem: &str, key_pem: &str) -> Result<Self, TlsManagerError> {
         let key_pair = Arc::new(KeyPair::from_pem(key_pem)?);
-        let params = CertificateParams::from_ca_cert_pem(cert_pem)?;
-        // P1-9: `params.self_signed(&key_pair)` re-signs the CA, producing a
-        // NEW certificate (fresh serial + signature) whose DER drifts from the
-        // PEM actually stored on disk — so the fingerprint surfaced to the UI
-        // and compared against the OS trust store never matched the real
-        // cert. Parse the on-disk PEM back to its raw DER instead; only
-        // `issuer_cert` (the rcgen handle used to sign leaf certificates)
-        // keeps the re-signed representation.
+        // P1-9: fingerprint the DER encoded in the on-disk PEM, not a
+        // re-signed replica. Reconstruct the issuer parameters from that DER
+        // and sign leaves from them directly, so loading never mints a new CA
+        // certificate whose serial or signature could drift from the file.
         let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).map_err(|error| {
             TlsManagerError::GenerationFailed(format!("parse CA cert PEM: {error}"))
         })?;
         let cert_der = pem.contents;
+        let params = ca_cert_params(&cert_der)?;
         let key_der = key_pair.serialize_der();
         let fingerprint = compute_fingerprint(&cert_der);
-        let issuer_cert = Arc::new(params.clone().self_signed(&key_pair)?);
 
         Ok(Self {
             cert_params: params,
             key_pair,
-            issuer_cert,
             cert_pem: cert_pem.to_string(),
             key_pem: key_pem.to_string(),
             cert_der,
@@ -163,9 +153,13 @@ impl RootCaPair {
             None => DynamicCertResolver::new(sign_data, storage.clone()),
         };
 
-        let mut config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(resolver));
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            crate::client::ring_crypto_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("safe default protocol versions should always be available")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(resolver));
         if let Some(protocols) = alpn_protocols {
             config.alpn_protocols = protocols;
         }
@@ -178,7 +172,6 @@ impl RootCaPair {
         RootCaSignData {
             cert_params: self.cert_params.clone(),
             key_pair: Arc::clone(&self.key_pair),
-            issuer_cert: Arc::clone(&self.issuer_cert),
         }
     }
 
@@ -207,7 +200,97 @@ impl RootCaPair {
 pub struct RootCaSignData {
     pub cert_params: CertificateParams,
     pub key_pair: Arc<KeyPair>,
-    pub issuer_cert: Arc<Certificate>,
+}
+
+/// Rebuild the CA issuer parameters from the persisted certificate DER.
+fn ca_cert_params(cert_der: &[u8]) -> Result<CertificateParams, TlsManagerError> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert_der).map_err(|error| {
+        TlsManagerError::GenerationFailed(format!("parse CA certificate: {error}"))
+    })?;
+
+    let mut params = CertificateParams::default();
+    // CertificateParams::default() seeds a placeholder CN; replace it with the
+    // exact subject DN from the persisted CA so leaf issuers match byte-for-byte.
+    params.distinguished_name = ca_distinguished_name(parsed.subject())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    params.key_usages.push(KeyUsagePurpose::CrlSign);
+    params.key_identifier_method = parsed
+        .extensions()
+        .iter()
+        .find_map(|extension| match extension.parsed_extension() {
+            x509_parser::extensions::ParsedExtension::SubjectKeyIdentifier(key_id) => {
+                Some(rcgen::KeyIdMethod::PreSpecified(key_id.0.to_vec()))
+            }
+            _ => None,
+        })
+        .unwrap_or(rcgen::KeyIdMethod::Sha256);
+
+    Ok(params)
+}
+
+/// Convert the persisted CA subject into an rcgen DistinguishedName while
+/// preserving each attribute's original ASN.1 string type.
+fn ca_distinguished_name(
+    subject: &x509_parser::x509::X509Name<'_>,
+) -> Result<rcgen::DistinguishedName, TlsManagerError> {
+    use rcgen::string::{BmpString, Ia5String, PrintableString, TeletexString, UniversalString};
+    use rcgen::{DnType, DnValue};
+    use x509_parser::der_parser::asn1_rs::Tag;
+
+    let invalid = |detail: &str| {
+        TlsManagerError::GenerationFailed(format!("parse CA certificate subject: {detail}"))
+    };
+    let mut dn = rcgen::DistinguishedName::new();
+    for rdn in subject.iter() {
+        let mut attributes = rdn.iter();
+        let attribute = attributes.next().ok_or_else(|| invalid("empty RDN"))?;
+        if attributes.next().is_some() {
+            return Err(invalid("multi-valued RDN is not supported"));
+        }
+        let oid = attribute.attr_type().to_id_string();
+        let arcs = oid
+            .split('.')
+            .map(|part| {
+                part.parse::<u64>()
+                    .map_err(|_| invalid("invalid attribute OID"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let data = attribute.attr_value().data;
+        let value = match attribute.attr_value().header.tag() {
+            Tag::BmpString => DnValue::BmpString(
+                BmpString::from_utf16be(data.to_vec())
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::Ia5String => DnValue::Ia5String(
+                Ia5String::try_from(text_value(data, &invalid)?)
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::PrintableString => DnValue::PrintableString(
+                PrintableString::try_from(text_value(data, &invalid)?)
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::T61String => DnValue::TeletexString(
+                TeletexString::try_from(text_value(data, &invalid)?)
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::UniversalString => DnValue::UniversalString(
+                UniversalString::from_utf32be(data.to_vec())
+                    .map_err(|error| invalid(&error.to_string()))?,
+            ),
+            Tag::Utf8String => DnValue::Utf8String(text_value(data, &invalid)?.to_owned()),
+            _ => return Err(invalid("unsupported string encoding")),
+        };
+        dn.push(DnType::from_oid(&arcs), value);
+    }
+    Ok(dn)
+}
+
+fn text_value<'a>(
+    data: &'a [u8],
+    invalid: &impl Fn(&str) -> TlsManagerError,
+) -> Result<&'a str, TlsManagerError> {
+    std::str::from_utf8(data).map_err(|_| invalid("non-UTF-8 string"))
 }
 
 /// Build a SAN DNS name, converting the hostname to Ia5String.
@@ -299,7 +382,8 @@ pub fn sign_host_certificate(
     params.not_after = rcgen::date_time_ymd(na_year, na_month, na_day);
 
     let host_key_pair = KeyPair::generate()?;
-    let cert = params.signed_by(&host_key_pair, &root_ca.issuer_cert, &root_ca.key_pair)?;
+    let issuer = rcgen::Issuer::from_params(&root_ca.cert_params, root_ca.key_pair.as_ref());
+    let cert = params.signed_by(&host_key_pair, &issuer)?;
 
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(host_key_pair.serialize_der()));
@@ -330,7 +414,8 @@ pub fn sign_host_certificate_from_data(
     params.not_after = rcgen::date_time_ymd(na_year, na_month, na_day);
 
     let host_key_pair = KeyPair::generate()?;
-    let cert = params.signed_by(&host_key_pair, &sign_data.issuer_cert, &sign_data.key_pair)?;
+    let issuer = rcgen::Issuer::from_params(&sign_data.cert_params, sign_data.key_pair.as_ref());
+    let cert = params.signed_by(&host_key_pair, &issuer)?;
 
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(host_key_pair.serialize_der()));
@@ -471,6 +556,21 @@ mod tests {
             authority_key_identifier(&loaded_der),
             Some(ca_ski),
             "signing with a CA reloaded from disk must reuse the persisted SKI"
+        );
+    }
+
+    #[test]
+    fn loaded_ca_leaf_issuer_matches_the_persisted_ca_subject() {
+        let root_ca = RootCaPair::generate().unwrap();
+        let loaded = RootCaPair::load_from_pem(root_ca.cert_pem(), root_ca.key_pem()).unwrap();
+        let (leaf_der, _host_key) = sign_host_certificate(&loaded, "example.com").unwrap();
+
+        let (_, ca_cert) = x509_parser::parse_x509_certificate(root_ca.cert_der()).unwrap();
+        let (_, leaf_cert) = x509_parser::parse_x509_certificate(&leaf_der).unwrap();
+        assert_eq!(
+            leaf_cert.issuer().as_raw(),
+            ca_cert.subject().as_raw(),
+            "a leaf signed after reload must reuse the CA subject DN unchanged"
         );
     }
 

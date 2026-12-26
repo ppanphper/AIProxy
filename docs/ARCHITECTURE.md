@@ -86,6 +86,7 @@ flowchart LR
     Note: 运行时 manager 保留内存快照，启动时从 SQLite 恢复，写入时同步持久化
     C --> G[Certificate Service]
     C --> H[Export Service]
+    C --> PB[aiproxy-protobuf 共享解码器]
     D --> I[(SQLite)]
     E --> I
     F --> I
@@ -96,10 +97,13 @@ flowchart LR
     D --> N[目标服务器]
     O[Codex / Claude Code / Cursor / Google Antigravity / DeepSeek Harness] -->|MCP stdio| P[aiproxy-mcp sidecar]
     P -->|read-only SQL / body range| I
+    P --> PB
     P --> Q[agent-access.json / agent-audit.jsonl]
     P -->|local IPC| R[desktop Agent control]
     R -->|bounded log allowlist| S[AIProxy app logs / audit metadata]
 ```
+
+`aiproxy-protobuf` 是桌面命令与 MCP 共用的纯 Rust 解码/投影/覆盖计算库，不直接访问数据库或文件系统。描述符集与 `(session_id, part)` 类型绑定保存在 SQLite，由桌面命令写入、MCP 只读；MCP 与桌面都只对有界读取的已完成会话正文调用同一解码入口。
 
 ## 5. 分层架构
 
@@ -226,10 +230,10 @@ CSP 策略：
 - `encrypted_tunnel.rs`：Encrypted 隧道采集与上报。`SslProxyingConfig::decision()` 把 CONNECT 分为 `Intercept / Excluded / IncludeMiss`，只有 `IncludeMiss`（Include 总开关开启、未命中启用规则，且不在 `sslBlindHosts`、未关闭全局 SSL）会创建 per-connection 的 `EncryptedTunnelSummary`。拨号前上报 `active`，拨号成功补 `connectMs`，转发期间按 1 秒节流合并双向字节，结束/空闲/错误/停止时上报终态；通道满时 progress 可丢弃，终态使用 awaited send 保证送达。该采集与既有 CONNECT 失败会话诊断并行，不复用会话 ID，也不进入普通请求计数、Insights、HAR 导出或 MCP 会话检索。
 - `host_pattern.rs`：域名模式匹配的共用实现（精确域名 / `*.example.com` 后缀 / CIDR / `*`），由上游代理绕行列表与 SSL 代理 include/exclude 列表共同使用。
 - `http_io.rs`：HTTP I/O 工具模块，含 `OwnedPrefixedStream`（首包回注 + WS relay）、`read_header_only()` 返回的 consumed/leftover 字节通过该工具回注给后续 IO。
-- `upstream_pool.rs`：协议感知的上游连接池，按 `(scheme, host, port)` 键复用连接。HTTP/2 连接通过可克隆 sender 多路复用；HTTP/1.1 在每个 key 下维护有界连接集合，每条连接通过独占 lease 保证请求字节不交错；忙连接会扩容拨号，达到上限后通过 `Notify` 排队并受独立等待超时约束。通过 `watch::Receiver` 通道实现雷鸣群体（thundering herd）防护；扩容拨号使用取消安全的 RAII 配额 guard，避免 future 取消后永久占用容量。池内建空闲连接驱逐定时器、driver 关闭驱逐和失败驱逐；h1 连接在超时/错误/显式关闭时会同步标记关闭并 abort driver。ALPN 协商结果直接决定 h2 或 h1 连接类型，避免 h1 fallback 后重复拨号。
+- `upstream_pool.rs`：协议感知的上游连接池，按 `(scheme, host, port, dns_override_ip)` 键复用连接。HTTP/2 连接通过可克隆 sender 多路复用；HTTP/1.1 在每个 key 下维护有界连接集合，每条连接通过独占 lease 保证请求字节不交错，新建连接先为创建方取得 lease 再发布到池中并唤醒等待者；忙连接会扩容拨号，达到上限后通过 `Notify` 排队并受独立等待超时约束。通过 `watch::Receiver` 通道实现雷鸣群体（thundering herd）防护；扩容拨号使用取消安全的 RAII 配额 guard，避免 future 取消后永久占用容量。池内建空闲连接驱逐定时器、driver 关闭驱逐和失败驱逐；h1 连接在超时/错误/显式关闭时会同步标记关闭并 abort driver。工作区的 HTTP/2 开关决定上游 TLS 是否通告 h2，ALPN 协商结果直接决定 h2 或 h1 连接类型，避免 h1 fallback 后重复拨号。
 - `timeouts.rs`：代理生命周期超时矩阵的唯一定义点。所有客户端读取、上游请求、隧道、断点等待、WebSocket 和响应体空闲超时都通过 `TimeoutKind` 集中声明；测试 override 也收敛到同一模块，避免生产常量散落和字符串化配置漂移。
 - `forward_request()` 使用 `hyper` 替代 `reqwest`，通过自定义 `TimingConnector` 采集全部 7 个 timing 阶段（dns / connect / tls / request_send / waiting / response_read / total） — `已实现`
-- `send_direct_request()`（Compose）继续使用 `reqwest`，仅提供部分 timing 阶段（totalMs / waitingMs / responseReadMs）
+- `send_direct_request()` / `send_direct_request_bytes()`（Compose）使用 hyper 直连发送，仅提供部分 timing 阶段（totalMs / waitingMs / responseReadMs）
 
 网络接口枚举实现机制：
 
@@ -244,7 +248,7 @@ DNS 覆盖实现机制：
 
 - `DnsManager` 管理运行时 DNS 映射规则列表，按 workspace 隔离
 - `resolve_dns_override()` 在连接上游前查询匹配的已启用规则，按优先级降序取第一个命中规则
-- HTTP/HTTPS 转发路径（reqwest）：将 URL 中的 host 替换为覆盖 IP，保留原始 Host header
+- HTTP/HTTPS 转发路径（hyper `TimingConnector`）：连接时使用覆盖 IP，保留原始 Host header 与 TLS SNI hostname
 - TCP 直连路径（blind tunnel、WebSocket）：将 `TcpStream::connect` 目标替换为覆盖 IP
 - TLS SNI 始终使用原始 hostname，不受 DNS 覆盖影响
 - `send_direct_request`（Compose）不应用 DNS 覆盖，保持直接请求语义
@@ -291,7 +295,7 @@ QuickJS 沙箱资源限制：
 WebSocket 注入（重放）实现机制：
 
 - `WsConnectionRegistry` 使用全局 `OnceLock<Mutex<HashMap<String, WsConnectionEntry>>>` 追踪所有活跃 WebSocket 连接，以 `session_id` 为键
-- 每个 WS 升级建立中继时，创建 `mpsc::unbounded_channel`，将发送端注册到 Registry，接收端传入 `relay_websocket_frames()`
+- 每个 WS 升级建立中继时，创建容量 64 的有界 `mpsc::channel`（`WS_INJECT_CHANNEL_CAPACITY`），将发送端注册到 Registry，接收端传入 `relay_websocket_frames()`；队列满时返回明确错误而非无限排队
 - 中继循环使用三路 `tokio::select!`：客户端帧、上游帧、注入通道帧
 - 前端通过 `inject_ws_message` 命令将帧发送到 Registry，Registry 通过 channel 转交中继任务
 - 注入帧遵循 RFC 6455 掩码规则：发往上游使用掩码（proxy as client），发往客户端不使用掩码（proxy as server）
@@ -346,6 +350,9 @@ TLS 证书缓存机制：
 - `compute_insights()` 基于 SQLite 对会话数据按 host / status code / method 分组统计，支持平均/P95 耗时、错误率、慢请求排名等指标
 - 会话失败原因以 `session_summaries.failure_origin`、`session_summaries.failure_kind` 与 `session_details.failure_message` 三个可空列持久化；迁移采用幂等加列，历史会话保持 `NULL`，由 `aiproxy-db` 读取时降级为不返回 `failure`。`failure.kind` 在 proxy-core 的 `ProxyError` / `UpstreamFailureKind` 中于格式化错误文本前分类，避免只剩不可检索的字符串
 - 客户端 TLS 握手失败与盲转发 CONNECT 失败生成状态码 `0` 的连接失败会话，同一 host 10 秒内最多一条；499 区分客户端主动断开（`client_closed`）与内部兜底（`proxy_internal`）
+- **权威完成记录**：`session_completions` 以会话 ID 记录单调完成序号（`sequence`）。只有某会话的终态详情 `session_details` 与完成记录在同一 SQLite 事务提交成功后，桌面层才会为该会话发出 `session-completed` 事件；普通 `session-upsert`、摘要缓存更新或单条落库失败不产生该信号。Agent 侧水位搜索、等待与 Protobuf 解码共用这一判定，不把 `finished_at` 非空当作完成。
+- **正文可用性元数据**：`session_details` 新增可空 `request_body_state` / `response_body_state`（`empty` / `present` / `dropped`）。终态详情与 `capture_budget::degrade_terminal_detail` 按方向记录；`capture_budget` 因预算清空正文引用时写入 `dropped`。捕获正文引用 `request_body_ref` / `response_body_ref` 内新增可选 `body_layer_source`（`decoded` / `identity` / `undecoded` / `unknown`），只记录可证实的字节层来源，不改变现有正文构建或 `decode_body_bytes` 结果
+- **Protobuf 存储**：`protobuf_descriptor_sets` 全局保存描述符原始字节、`sha256`（唯一）、名称、文件名、大小与导入时间；`protobuf_session_bindings` 以 `(session_id, part)` 为主键保存会话级确认，外键随会话清理，并记录描述符 SHA-256、消息类型、可选 service / method 与确认时间。`crates/db/src/protobuf.rs` 提供 CRUD 与 `SchemaCapabilities.protobuf_descriptors` 能力探测（旧库只读打开为 `false`）。删除描述符集时外键级联清除引用它的绑定
 
 批量持久化机制：
 
@@ -388,6 +395,7 @@ TLS 证书缓存机制：
 - 当前导出内容主要由前端纯函数生成，再通过 `save_text_file` / `save_media_file` 写入本地文件
 - HAR 导入通过 Tauri 文件读取命令进入前端解析与会话转换流程
 - 已删除旧的空壳 `exporter` crate；后续只有当导出逻辑具备跨端复用价值和独立测试面时，才允许重新抽出 Rust crate
+- Protobuf / gRPC 的 HAR 解码扩展由前端 `session-export.helpers.ts` 显式开启（默认关闭），经 `decode_session_protobuf` 只对已确认绑定的已完成会话解码，写入 `_aiproxy.protobuf`（默认 `redacted-text` 投影、类型 / 描述符摘要、帧或错误占位、`termination`、`bodyCoverage` 与可见字段 / schema 比较范围）；原始 `postData` / `content` 表示不变。批量解码有界并发、共享预算并支持取消；解码失败只记录错误字段，不使导出失败，部分结果带 `partial` / 覆盖原因。会话快照同理只带已确认的 `protobuf` 扩展，cURL 导出保持现状
 
 ## 6.7 `mcp-server` 与 Agent Access
 
@@ -460,6 +468,89 @@ TLS 证书缓存机制：
 
 详细契约见 `docs/MCP_AGENT_SKILL_ARCHITECTURE.md`、`docs/DECISIONS/ADR-006-local-mcp-agent-access.md`、`docs/DECISIONS/ADR-007-agent-control-ipc.md`、`docs/DECISIONS/ADR-008-bounded-diagnostic-log-access.md`、`docs/DECISIONS/ADR-009-agent-replay-and-temporary-rules.md`、`docs/DECISIONS/ADR-010-automation-runtime-and-evidence.md`、`docs/DECISIONS/ADR-011-agent-access-limited-grants.md` 与 `docs/API_SPEC.md` 6.14。
 
+### Protobuf / gRPC 的 MCP 边界
+
+- 工具契约 `4.2`（additive）新增只读工具 `list_protobuf_descriptors`、`decode_session_protobuf`，并给 `get_session_body`、`get_session_fields`、`search_session_fields`、`compare_sessions` 增加可选 `decode: "protobuf"`；缺省行为不变。
+- 权限沿用现有枚举：`list_protobuf_descriptors` 只需 `readSessions`；解码工具与旧工具的 `decode: "protobuf"` 需要 `readSessions` + `readBodies`（临时授权流程），`raw` 模式另需 `readRawBodies`。`context.rs` 的 `SchemaCapabilities` 增加 `protobufDescriptors`，旧库为 `false` 时 Protobuf 能力返回 `SCHEMA_INCOMPATIBLE` 而不崩溃。
+- 类型选择、字节层判定、分帧、投影、覆盖与终止状态由共享 `aiproxy-protobuf` 与 MCP 公共辅助模块完成，各工具不自行决定类型或跳过失败帧。字段搜索游标绑定描述符快照与会话绑定版本，变化返回 `CURSOR_STALE`。
+- headless（`aiproxy-capture` + `aiproxy-mcp --data-dir` 独立模式）不开放字段解码：新工具不加入 `HEADLESS_TOOLS`；四个既有工具在读取正文、申请临时授权或解析会话之前检查 `is_headless() && decode == "protobuf"` 并返回 `FEATURE_NOT_AVAILABLE`。不带 `decode` 的路径不变。
+
+## 6.8 `aiproxy-protobuf` 与 Protobuf / gRPC 解码链路
+
+职责：
+
+- `crates/protobuf`（Cargo 包名 `aiproxy-protobuf`）是桌面后端与 MCP 共用的纯 Rust 领域库：解析 descriptor set、按消息全名或 RPC 路径解析类型、判定外层字节层、分帧与解压、动态解码、类型感知投影、终止状态与覆盖范围计算；`live.rs` 还提供进行中 gRPC 的有界增量分帧。它不访问数据库、文件系统或 Tauri，不写抓包正文。
+- 依赖 `prost` + `prost-reflect` + `prost-types` 解析 FileDescriptorSet 与动态消息；`flate2` 做有界 `gzip` 解压；`base64` 做 gRPC-Web 文本解码；`sha2` 计算描述符摘要。不手写 protobuf 解析器。
+
+模块划分：
+
+| 模块 | 职责 |
+| --- | --- |
+| `descriptor.rs` | 校验并解析二进制 FileDescriptorSet（≤ 4 MiB），生成 SHA-256 与摘要（文件、包、消息、服务、方法、streaming 标记），按消息全名解析、按 RPC 路径列出候选 |
+| `framing.rs` | 输入适配层与分帧：外层 `Content-Encoding` 来源判定、原生 gRPC / gRPC-Web 二进制 / gRPC-Web 文本 / 裸 Protobuf 识别、`offsetBasis`、gRPC-Web 文本有界增量 Base64 解码、逐帧 `grpc-encoding`（`identity` / `gzip`）与 tail 处理 |
+| `live.rs` | 进行中 gRPC / gRPC-Web 的增量帧读取（`LiveGrpcFramer`）：按任意 HTTP chunk 边界读取、文本 Base64 尾量子仅在 EOF 冲刷、不分配超过单帧上限的载荷、保留无效/超限帧的位置并列出 `LiveGrpcIssue`；不访问 schema、不解压 |
+| `decode.rs` | `DecodeRequest` 与 `decode_protobuf()` 主入口：解析类型 → 选择/确认判定 → 分帧 → wire 预扫描 → 解压 → 动态解码 → 投影 → 覆盖 / 终止计算；返回固定的 `ProtobufDecodeResult` |
+| `status.rs` | gRPC `grpc-status` / `grpc-message` / `grpc-status-details-bin` 与 trailers 解析；区分 trailers-only、trailer 位置、损坏 trailer 与头 / 尾部冲突；输出 `termination` 与 `GrpcStatus` |
+| `projection.rs` | `ProjectionMode`（`metadata` / `redacted-text` / `raw`）与 `ProjectionRedactor`；在 diff / JSONPath / 搜索匹配 / 脱敏记录之前执行类型感知投影；输出脱敏记录与 `OmittedField` |
+| `coverage.rs` | `BodyAvailability`、`BodyCoverage`、`BodyCoverageReasons`、`SchemaComparison`、`ProtobufComparison` 及帧/字段指纹 |
+| `limits.rs` | 具名限额常量与 `DecodeLimits`：帧大小、解压、帧数、wire 字段、repeated、消息节点、嵌套深度、输出与并发/批次预算 |
+| `error.rs` | `ProtobufErrorCode` 与结构化 `ProtobufError`（含可选 offset），映射到桌面 / MCP 错误码 |
+
+关键数据流（桌面与 MCP 同构）：
+
+```mermaid
+sequenceDiagram
+    participant UI as Inspector / Compare / HAR / MCP
+    participant Cmd as Desktop commands / MCP tools
+    participant DB as SQLite + BodyStore
+    participant PB as aiproxy-protobuf
+
+    UI->>Cmd: decode_session_protobuf / decode:"protobuf"
+    Cmd->>DB: session_completions 完成记录？
+    alt 未完成
+        Cmd-->>UI: SESSION_NOT_COMPLETED
+    else 已完成
+        Cmd->>DB: 详情 / body 引用 / request_body_state / bodyLayerSource / 绑定
+        Cmd->>DB: 按元数据上限有界读取正文
+        Cmd->>PB: DecodeRequest(metadata, body, binding, descriptor, projection)
+        PB->>PB: 外层字节层 → 分帧/Base64 → 预扫描 → 解压 → 动态解码 → 投影 → 覆盖/终止
+        PB-->>Cmd: ProtobufDecodeResult
+        Cmd-->>UI: frames[] / status / bodyAvailability / bodyCoverage / termination
+    end
+```
+
+职责边界：
+
+- **类型判定集中**：只有 `decode_protobuf()` 决定 `resolution`（`confirmed` / `candidate` / `ambiguous` / `missingDescriptor` / `missingType` / `unsupported` / `unconfirmedType`）。绑定必须精确匹配会话、方向、描述符集与 SHA-256、消息类型；`allowUnconfirmedPreview` 仅用于桌面候选预览，不产生已确认证据，也不被字段搜索、Compare、HAR 扩展或 MCP 消费。裸 Protobuf 不自动猜类型。
+- **稳定输出**：`frames[]` 固定按协议顺序，`index` 等于数组下标；trailer 与失败帧占位；`bodyAvailability`、`bodyCoverage`、`termination` 分离。未处理正文（`bodyUnavailable`）不构造“零帧完整”结果；`termination.applicability == "notApplicable"` 没有 `trust`。Compare / AI / HAR / MCP 复用同一结构，不各自枚举截断或终止标记。
+- **预算前置**：读取前看引用元数据与大小上限并做有界读取（不使用无界整段复制）；解码前先做有界 wire 预扫描（tag / 字段出现次数 / 嵌套 / 解压后估算的元素与子消息），通过后再调用 `DynamicMessage::decode`；解压前检查单帧与累计上限；输出使用有界序列化预算；批量 Compare / 搜索 / HAR 限制并发并共享批次预算、支持取消。超限产生 `decodeLimit` / `outputTruncated` 等覆盖原因，不会把“解码后节点计数”当作内存保护。
+- **不改变现有正文**：捕获层只记录可证实的 `bodyLayerSource` 与按方向的正文状态；`http_io.rs` 的 `build_body_reference` / `decode_body_bytes` 与脚本共用路径的字节结果不变，HAR 原始正文、脚本和普通 Inspector 行为保持兼容。未来若修复通用编码链处理，需作为独立可见的兼容性变更验收。
+- **测试与验收**：`crates/protobuf` 以合成 FileDescriptorSet 与合成帧覆盖解码、终止状态、字节层、投影、预算与覆盖模型；`aiproxy-db` 覆盖新表迁移 / CRUD / 级联 / 能力 / 完成判定；`aiproxy-mcp` 覆盖工具清单、权限、脱敏、预算、游标与 headless；`aiproxy-desktop` 覆盖命令、完成信号、有界读取与错误映射；前端覆盖 Inspector / Compare / HAR / i18n / 文档清单。
+
+### 进行中 gRPC 的实时检视链路
+
+- **转发入口保持非阻塞**：`proxy-core` 在请求体门控允许流式时让 gRPC (`application/grpc[+proto]`) 请求使用 `StreamingRequestBody::from_start`，从首字节向上游转发，而不是等客户端 EOF；`RequestTeeBody` 在转发同一 chunk 的同时送给 `GrpcLiveTap`。请求与响应以 `GrpcIdle`（默认 10 分钟）共享双向空闲预算，等待响应头、上传安全网与响应泵都以最近任一方向的数据进展续期；下游完全停止读取导致有界响应通道堵塞时仍使用独立的 30 秒消费停滞上限。
+- **响应 tap**：`should_stream_response` 对非 HEAD/1xx/204/304 的 gRPC 响应在流式门控允许时返回真；命中需完整正文的响应规则或 trailers-only（`is_end_stream`）则保持缓冲路径。流式泵 `StreamingBody` / `pump_stream` 在捕获前向 `GrpcLiveTap` 推送数据、排入 trailer frame 前后保持顺序，并在终态完成信号前释放 tap。
+- **内存边界**：`proxy-core/src/grpc_live.rs` 的 `GrpcLiveStore` 仅在桌面本地代理启动成功后 `enable()`。每个活动会话保留最近至多 256 帧 / 1 MiB 载荷，单帧载荷至多 256 KiB，最多 32 个活动会话；淘汰只从最旧端发生，`sequence` 两方向合并递增且永不回收。快照只含帧结构，不序列化载荷；`message()` 仅在本地命令显式选帧时返回一个原始帧。超限/无效帧不保留载荷；`LiveGrpcIssue` 去重记录 HTTP 编码、Base64、无效 flag、截断与超限问题。外层非 `identity` 的 `Content-Encoding` 不做实时解压，`x-gzip` 与 `gzip` 归一化后交给共享解码器。
+- **会话身份与清理**：在请求规则完成后、pending 摘要发布前以最终 `session_id` 登记；`AppState::live_grpc_for_session` 只允许当前摘要缓存可见（未被清空/删除）的会话查询。清理或删除、缓存容量淘汰、代理 `shutdown()` 都移除对应/全部实时缓冲区；流终态完成时 completion 任务释放 guard，随后才发送终态会话，前端收到已提交的 `session-completed` 后切换到离线 `decode_session_protobuf`。实时数据不写数据库、不进入 HAR / MCP / AI / 导出。
+- **桌面命令**：`commands/protobuf/live.rs` 的 `list_live_grpc_frames` 只返回快照；`get_live_grpc_frame` 返回单帧原始载荷前 1 KiB 十六进制。只有 `allowUnconfirmedPreview=true` 且 `kind=data` 时才用所选/自动匹配描述符调用共享 `decode_protobuf`（`redacted-text`、原帧 index/offset、单帧 256 KiB 输出预算，并把错误 offset 从合成单帧平移到原方向字节层）。预览始终是候选，不要求完成记录、不写绑定、不进入脱敏字段证据链；`previewError` 只有错误码，Hex 仍可用。预览并发与原解码共享信号量。
+- **桌面 UI**：`SessionInspectorProtobufPane` 仅在**进行中且识别为 gRPC / gRPC-Web** 时显示 `LiveGrpcTimeline`；`useLiveGrpcFrames` 仅在此面板打开且未暂停时约每 350ms 轮询（不是事件推送）。`LiveGrpcTimeline` 合并两方向帧并支持全部/请求/响应筛选、暂停/恢复与自动跟随滚动；点选帧会冻结快照并读取 Hex；`LiveGrpcFrameDetails` 用描述符下拉与显式按钮请求未确认预览。进行中的裸 Protobuf 仍走原“未完成”提示，不轮询实时源。
+
+### Compose 主动 gRPC 客户端链路
+
+- `aiproxy-protobuf/src/message.rs` 提供主动调用专用的严格 JSON 编解码：`encode_grpc_json_message` 用 `prost-reflect` 标准映射与 `deny_unknown_fields=true` 将 JSON 对象编码为未分帧消息（JSON 8 MiB / payload 4 MiB 上限），`decode_grpc_json_message` 先做 wire pre-scan 再动态解码并输出标准 protobuf JSON（8 MiB 输出上限）。它与离线 `decode_protobuf` 的脱敏/覆盖契约分离，因为主动调用需要展示真实 JSON，且不作为抓包字段证据。
+- `proxy-core/src/grpc_client.rs` 是纯传输/调用注册层：`GrpcClientManager` 最多登记 16 个准备中或活动调用；每调用 `callId`、有界 mpsc 出站队列 32、AbortHandle、EventSink（单调用递增 sequence，finish 后拒绝后续事件，序列化输出 `GrpcClientEvent`）。基于 tonic 0.14 `Channel` + 自定义 raw-bytes `Codec`，`http://` 走 h2c prior knowledge、`https://` 用原生+内置 webpki 根证书校验 TLS/主机名；不使用代理池、重定向、HTTP/1.1 或 gRPC-Web。自动管理 `content-type`、`te: trailers`、`grpc-accept-encoding: gzip`，仅接受 `application/grpc` / `application/grpc+*` 响应；支持 gzip 响应并按 4 MiB 帧上限传递。自定义 metadata 在入队前校验，拒绝保留协议头；`-bin` 以 Base64 编解码。
+- 传输生命周期：`start` 在注册表中预留 callId 后 spawn driver（可安全由桌面 `run_blocking_command` 线程调用），先返回 `requestMessage` 初始事件再发送帧，避免早到事件乱序；非 client-streaming 自动关闭请求半边。`send_message` 在 `spawn_blocking` 编码后取得队列 permit、先发 `requestMessage` 事件再送入帧；`half_close` 丢弃请求 sender 令 h2 END_STREAM，响应仍继续读取；`cancel` 使准备中的预留失效，对已激活的调用移除登记、中止传输并发出唯一 `finished{CANCELLED}`，返回是否取消了准备中或活动调用。driver 的最终 `finished` 以 Tonic Status/infer_grpc_status 为准：成功 `statusCode=0`，非零为 gRPC 状态，空成功但无 grpc-status 不会被当作成功；本地连接/TLS/内容类型/超时错误用 `errorCode` 表达。
+- 超时沿用集中表：连接使用 `ConnectTunnelConnect`，等待响应头使用 `UpstreamRequest`（默认 120 秒），逐条响应等待使用 `GrpcIdle`（默认 10 分钟）；暂不提供 per-call deadline。响应单消息解码失败仅发 `responseMessage{decodeError,decodeErrorMessage}` 并继续流；不阻断 RPC。
+- **桌面命令与事件**：`commands/grpc_client.rs` 的 `start_grpc_client_call` 先向 manager 预留 `callId`，在阻塞线程读 DB 描述符并做完整性校验和解析，再将有效预留转为活动调用；`send_grpc_client_message` 等待核心编码/发送；`half_close_grpc_client_call` 与 `cancel_grpc_client_call` 为内存控制。事件统一通过 Tauri `grpc-client-event` 发送（共享类型 `GrpcClientEvent`）；命令不写 Sessions/SQLite，不经过代理/规则，不进入 MCP/AI/HAR。前端监听先于 start，用前端生成 callId 匹配并缓冲 start 返回前的事件。
+- **前端 Compose**：`pages/compose/index.tsx` 顶部 `HTTP | gRPC` 协议切换，gRPC 分支挂载 `features/compose/components/GrpcComposeWorkspace.tsx`。它选择描述符集与方法（输入/输出类型与 streaming 徽标）、输入 origin/metadata/Protobuf JSON、替换环境变量、发起/发送/半关闭/取消，并显示响应 headers、请求/响应消息、trailers 与终态；支持无描述符时导入 `.pb`/`.protoset` 或编译根 `.proto` 源码。`grpc-client-call.ts` 负责事件 reducer（按 sequence 排序/去重、最多 1024 条事件和 16 MiB 消息历史，超限保留响应头、终态及最新消息并计 droppedEvents、requestOpen/ended），`use-grpc-client-call.ts` 负责全局事件订阅、事件缓冲、命令调用和组件卸载取消；这些结果仅存在于当前页面内存。
+
+### Protobuf 描述符 `.proto` 源码导入
+
+- `commands/protobuf/proto_source.rs`（仅桌面层）通过 `protox = 0.10` 在本地编译 `.proto` 根文件：`Compiler::with_file_resolver` 使用 `BoundedSourceResolver`（仅允许所选根文件规范化父目录下的相对 `.proto` 路径，拒绝 `..`、绝对路径、反斜杠、控制字符与解析后越出根目录的符号链接）后接内置 `GoogleFileResolver` 解析 well-known 类型；`include_imports=true`、`include_source_info=false`。资源上限为单文件 1 MiB、总计 8 MiB、最多 256 个唯一文件；编译结果须 ≤ 4 MiB 并通过共享 `ParsedDescriptorSet::parse`，随后复用 `import_protobuf_descriptor_bytes_impl` 校验/SHA-256 去重/入库。
+- 编译失败返回结构化 `PROTOBUF_PROTO_COMPILE_FAILED`（`details.file`；消息截断），非法路径/扩展名返回 `PROTOBUF_PROTO_SOURCE_INVALID`；取消文件选择返回 `null`。不保存源码文本、不写日志；描述符名称取根文件 stem、`fileName` 保留根 `.proto` 文件名，后续修改不会自动刷新。当前没有服务端反射、自定义 include 根或远程依赖拉取。
+- 前端客户端 `importProtobufProtoFile()` 与 `useImportProtobufProtoSource()` 在成功后递增 descriptor 版本并刷新查询；入口为描述符管理对话框和 Compose gRPC 模式的 **导入 .proto 源码** 按钮（`getProtobufErrorHintKey` 为两个新错误码提供中英文提示）。导入逻辑不进入 MCP/headless，也不改变会话确认或离线证据规则。
+
 ## 7. 前后端交互设计
 
 ## 7.1 通讯模式
@@ -511,12 +602,19 @@ TLS 证书缓存机制：
 - `list_api_environment_variables` / `set_api_environment_variables`
 - `list_api_global_variables` / `set_api_global_variables`
 - `get_insights` — `已实现`，基于 SQLite 聚合查询返回流量统计分析结果
+- `list_protobuf_descriptor_sets` / `import_protobuf_descriptor_set` / `import_protobuf_proto_file` / `delete_protobuf_descriptor_set` — `已实现`，描述符集摘要、后端文件选择器导入二进制 set 或有界本地编译根 `.proto`（输出 ≤ 4 MiB、校验 FileDescriptorSet、SHA-256 去重）与删除（级联使绑定失效）
+- `list_protobuf_message_types` / `list_protobuf_session_bindings` / `confirm_protobuf_session_binding` / `delete_protobuf_session_binding` — `已实现`，消息类型列表与会话级 `(sessionId, part)` 确认的读取、保存与移除；确认时重校验完成记录、描述符、消息类型、方法存在与方向匹配
+- `decode_session_protobuf` — `已实现`，已完成会话的离线 Protobuf 解码；只对匹配的已确认绑定返回 `confirmed`，`allowUnconfirmedPreview=true` 仅用于桌面候选预览；有界读取正文并经共享 `aiproxy-protobuf` 返回固定 `frames[]`、状态、可用性 / 覆盖 / 终止信息
+- `list_live_grpc_frames` / `get_live_grpc_frame` — `已实现`，仅桌面本地、只读的进行中 gRPC / gRPC-Web 实时帧快照与单帧有界 Hex / 显式未确认候选预览；不读写数据库、不要求完成记录、不进入 MCP / HAR / AI / 导出，详见 API 规范 6.15
+- `start_grpc_client_call` / `send_grpc_client_message` / `half_close_grpc_client_call` / `cancel_grpc_client_call` — `已实现`，Compose 的主动直连 gRPC 调用（一元/服务端流/客户端流/双向流）；通过 `grpc-client-event` 推送事件，支持 metadata、严格 Protobuf JSON、半关闭、取消、gzip 响应与 Status 映射；不写 Sessions / 数据库 / MCP / 导出，详见 API 规范 6.16
+- `list_session_completion_records` — `已实现`，读取已提交的 `session_completions`（`{ sessionId, sequence }`），供前端初始化权威完成信号；旧库无表时返回空列表或结构化能力错误（以实际能力探测为准）
 
 ## 7.3 关键事件示例
 
 - `session-upsert`
 - `session-remove`
 - `sessions-cleared`
+- `sessions-clear-committed`
 - `sessions-restored`
 - `sessions-removed`
 - `encrypted-tunnel-upsert` — `已实现`，推送单条盲转发隧道的完整快照（`active` 及终态），前端按连接 ID 合并
@@ -524,10 +622,12 @@ TLS 证书缓存机制：
 - `breakpoint-hit` — `已实现`，代理管道在断点命中时向前端推送 `BreakpointHit` 载荷，包含 session ID、阶段、请求/响应详情
 - `ws-message`
 - `ws-connection-status`
+- `session-completed` — `已实现`，载荷为 `{ sessionId, sequence }`，表示该会话的终态详情与完成记录已提交。只有事务提交成功后按记录发出；单条落库失败不发，重试提交成功可补发。它不是 `session-upsert` 的替代品，也不能由普通摘要更新推导。前端订阅后与 `list_session_completion_records` 初始化写入同一完成状态仓库，驱动 Protobuf 解码查询的启用与刷新（包括状态码 0 的已落库终态失败和重试后提交）
 
 ## 7.4 前端事件批处理
 
 - `session-upsert` 与 `session-remove` 事件在前端经过批处理合并：`useSessionEvents`（由 `AppShell` 挂载）使用 100ms 缓冲区（buffer）合并连续事件，在每个批处理周期内统一执行 React Query 缓存更新与容器状态更新，避免高频事件导致的重复渲染
+- `session-completed` 不并入 `session-upsert` 的缓存刷新语义：它更新独立的完成状态仓库（`sequence` 单调、同会话保留最新），Protobuf 查询键包含完成状态版本；没有权威完成记录的会话不发起字段解码请求
 - `encrypted-tunnel-upsert` 使用同一个 100ms 缓冲周期按连接 ID 合并；快照与事件交错时以 `lastActivityAt`、终态粘滞和字节计数单调性为准，避免迟到的命令快照覆盖较新状态
 - 摘要缓存达到上限后，每条新请求都会触发一次淘汰事件；Tauri 事件没有背压，逐事件做整表拷贝和重渲染会让 WebView 积压事件、内存持续上涨，因此淘汰也必须走批处理
 
@@ -578,6 +678,30 @@ sequenceDiagram
     UI->>UI: 渲染概览卡片、Host 表格、分布图、慢请求列表
 ```
 
+### 完成信号与 Protobuf 解码数据流
+
+```mermaid
+sequenceDiagram
+    participant P as Proxy / Repository
+    participant DB as SQLite (session_details + session_completions)
+    participant E as Tauri events
+    participant UI as Inspector / Compare / HAR
+    participant Cmd as decode_session_protobuf
+
+    P->>DB: BEGIN：终态 session_details、body 状态与引用 + session_completions 完成序号
+    DB-->>P: COMMIT 成功
+    P->>E: session-completed { sessionId, sequence }
+    E-->>UI: 更新完成状态仓库（历史加载走 list_session_completion_records）
+    UI->>Cmd: 仅当有权威完成记录：{ sessionId, part, descriptorSetId?, messageType?, allowUnconfirmedPreview? }
+    Cmd->>DB: 读取完成判定、详情、引用元数据、绑定与描述符
+    Cmd->>Cmd: 有界读取正文 → aiproxy-protobuf 解码 / 投影
+    Cmd-->>UI: ProtobufDecodeResult（已确认或未确认候选、frames、状态、可用性 / 覆盖 / 终止）
+```
+
+- 提交失败（例如同批中某条写入失败）不会发出该会话的 `session-completed`，普通 `session-upsert` 或摘要更新也不能让前端的 Protobuf 查询变为启用；重试提交成功后补发信号。前端查询键包含 `sessionId`、`part`、`descriptorSetId`、`messageType`、`allowUnconfirmedPreview`、绑定版本、描述符列表版本与完成状态版本；候选快速切换时不同参数使用不同键并丢弃乱序响应。
+- 历史会话不使用缓存推测完成：首次加载通过 `list_session_completion_records` 初始化已提交记录后启用查询。状态码 0 但已提交终态失败的会话同样视为完成。
+- 查询启用条件：会话已完成，且存在已确认绑定或用户显式开启候选预览（`allowUnconfirmedPreview=true`）；裸 Protobuf 在用户选择并确认前不自动解码。Compare 与 HAR 只请求已确认绑定；HAR 扩展默认关闭，开启后经同一 `decode_session_protobuf` 批量解码并受预算 / 并发约束。
+
 ## 9. 数据模型
 
 ## 9.1 实体关系
@@ -593,6 +717,9 @@ erDiagram
     API_COLLECTION ||--o{ API_COLLECTION_ITEM : contains
     API_COLLECTION ||--o{ API_COLLECTION : parent_of
     API_ENVIRONMENT ||--o{ API_ENVIRONMENT_VARIABLE : owns
+    SESSION ||--o| SESSION_COMPLETION : completes
+    SESSION ||--o{ PROTOBUF_SESSION_BINDING : owns
+    PROTOBUF_DESCRIPTOR_SET ||--o{ PROTOBUF_SESSION_BINDING : referenced_by
 ```
 
 ## 9.2 核心实体
@@ -638,6 +765,33 @@ erDiagram
 - `h2_stream_id` — 可选 HTTP/2 stream 标识符，仅在 HTTP/2 会话中填充
 - Headers 可能包含 pseudo-headers（`:method`、`:path`、`:scheme`、`:authority`、`:status`），以 `is_pseudo: true` 标记
 - `trailers` — 可选 HTTP/2 response trailers
+- 捕获正文引用 JSON 可选 `bodyLayerSource`（`decoded` / `identity` / `undecoded` / `unknown`），旧数据缺省为 `unknown`；不改变原正文内容
+- 详情行新增可空 `request_body_state` / `response_body_state`（`empty` / `present` / `dropped`），记录可按方向证实的正文捕获 / 丢弃状态；旧库缺列按 NULL 兼容
+
+### `protobuf_descriptor_sets` — 已实现（全局，不按 workspace 隔离）
+
+- `id` — UUID / 主键
+- `name` — 导入时由文件名生成（去扩展名的 stem；`.proto` 编译导入取根文件 stem）
+- `file_name` — 原始 `.pb` / `.protoset` 文件名，或 `.proto` 编译导入的根 `.proto` 文件名
+- `sha256` — 内容 SHA-256，唯一，用于去重与绑定校验
+- `size_bytes` — 原始字节数（≤ 4 MiB）
+- `descriptor_bytes` — 校验/编译后的 FileDescriptorSet BLOB（`.proto` 源码本身不保存）；API 摘要不返回该字段
+- `created_at` — RFC 3339 导入时间
+
+### `protobuf_session_bindings` — 已实现（会话级确认）
+
+- 主键 `(session_id, part)`，`part` ∈ `request` / `response`；`session_id` 外键随会话删除级联清除
+- `descriptor_set_id` — 引用 `protobuf_descriptor_sets(id)`；删除描述符集时级联清除引用它的绑定
+- `descriptor_sha256` — 确认当时描述符内容的 SHA-256；与当前描述符不一致时绑定失效
+- `message_type` — 完整消息全名（如 `pkg.CreateOrderResponse`）
+- `service_name`、`method_name` — 可选，gRPC 方法信息
+- `confirmed_at` — RFC 3339 确认时间
+
+### `session_completions` — 已实现（权威完成记录）
+
+- `session_id` — 主键 / 外键；随会话删除
+- `sequence` — 单调完成序号，用于 `w2` 水位、等待与字段搜索固定上界
+- 只有终态详情与完成记录在同一事务提交成功后，桌面层才发出 `session-completed`；`finished_at` 非空不作为完成依据。旧会话迁移时按既有完成状态补录序号
 
 ### `breakpoint_rule`
 
@@ -825,6 +979,7 @@ erDiagram
 - API Collections、Collection Items、Environments、Environment Variables、Global Variables
 - Throttling / Rewrite / Script 执行记录
 - 应用设置
+- Protobuf 描述符集（原始 FileDescriptorSet 字节与 SHA-256）、会话级类型绑定、会话完成记录（`session_completions`）与正文捕获状态 / 字节层来源元数据；描述符集为全局数据，不按 workspace 隔离
 
 ### 10.2 文件系统存储内容
 
@@ -863,8 +1018,8 @@ erDiagram
 
 ### 页面结构映射
 
-- `SessionsPage`：`Sessions Header Toolbar`（Search / Clear / Export）+ `Session Explorer Pane` + `Split Resize Handle` + `Session Inspector Workspace` + `SessionContextMenu`；`SessionExportDialog` 处理 `Session Snapshot / HAR / cURL` 三类导出，右键菜单负责复制、重放、Host 聚焦 / 忽略与规则页跳转
-- `ComposePage`：`SectionCard "Request Builder"`（Method/URL/Headers/Body/Query 编辑器）+ `SectionCard "Response Preview"`（复用 Inspector 组件渲染 Overview/Headers/Body/Timing），`Send` + `Export cURL` 工具栏按钮
+- `SessionsPage`：`Sessions Header Toolbar`（Search / Clear / Export）+ `Session Explorer Pane` + `Split Resize Handle` + `Session Inspector Workspace` + `SessionContextMenu`；`SessionExportDialog` 处理 `Session Snapshot / HAR / cURL` 三类导出，右键菜单负责复制、重放、Host 聚焦 / 忽略与规则页跳转。Protobuf / gRPC 会话的请求与响应区增加 **Protobuf** 标签页（`SessionInspectorProtobufPane` / `ProtobufFrameCard`），描述符管理与会话级确认在 `ProtobufDescriptorManagerDialog` 中完成；进行中的 gRPC / gRPC-Web 会话在这里显示 `LiveGrpcTimeline` / `LiveGrpcFrameDetails` 的实时帧时间线，候选解码预览始终带未确认警示，完整说明见 `docs/API_SPEC.md` 与 `docs/PAGE_BLUEPRINTS.md` §4.11
+- `ComposePage`：顶部 `HTTP | gRPC` 协议切换；HTTP 模式为 `SectionCard "Request Builder"`（Method/URL/Headers/Body/Query 编辑器）+ `SectionCard "Response Preview"`（复用 Inspector 组件渲染 Overview/Headers/Body/Timing），`Send` + `Export cURL` 工具栏按钮。gRPC 模式为 `GrpcComposeWorkspace` 的左右分栏：描述符/方法、origin、metadata、Protobuf JSON、发起/继续发送/半关闭/取消，以及 headers、逐条请求/响应消息、trailers、终态；直连调用不写入 Sessions
 - `CollectionsPage`：三栏布局 — `CollectionTreePane`（集合/文件夹树）+ `CollectionItemListPane`（请求列表）+ `CollectionItemEditorPane`（请求编辑器，复用 ComposeRequestSection + ComposeResponseSection）。底部环境选择器支持切换环境，变量替换引擎支持 `{{key}}` 语法
 - `ComparePage`：独立 AI 对比工作台；顶部选择 Left / Right sessions，中间展示 summary / query / headers / body / timing diff，右侧 AI Summary 面板通过 `summarize_session_diff` 手动生成解释。Body diff 默认 lazy，展开后才计算 JSON path / 文本行 diff；超大 body 受 size guard 保护，截断和 binary / non-text 状态通过 section 元数据展示。AI payload 默认脱敏，模型配置来自 Settings 的 AI Model section
 - `RulesPage`：顶层 `Rule Center` 卡片 + `Tabs` 切换规则域（Breakpoint / Rewrite / Mapping / Script）；`Mapping` 内部用分段控制切换 Map Local / Map Remote / DNS，规则编辑采用 `Rule List Pane` + `Rule Editor Pane`
@@ -921,6 +1076,7 @@ erDiagram
 | 代理设置或退出恢复 | [代理命令](../apps/desktop/src-tauri/src/commands/proxy.rs) → [平台实现](../apps/desktop/src-tauri/src/system_proxy/) | [恢复逻辑](../apps/desktop/src-tauri/src/system_proxy_recovery.rs) · [系统代理说明](SYSTEM_PROXY.md) |
 | 抓包写入或查询 | [桌面持久化](../apps/desktop/src-tauri/src/bootstrap/repository.rs) 或 [独立抓包](../crates/capture-cli/src/capture.rs) | [共用转换](../crates/capture-store/src/lib.rs) · [数据库](../crates/db/src/) · [MCP 读取](../crates/mcp-server/src/tools/) |
 | Agent 权限或自动化 | [设置](../apps/desktop/src/pages/settings/sections/AgentAccessSection.tsx) · [MCP 注册](../crates/mcp-server/src/server.rs) | [控制协议](../crates/agent-control/src/) → [桌面执行](../apps/desktop/src-tauri/src/agent_control.rs) · [授权](../apps/desktop/src-tauri/src/agent_grants.rs) · [自动化](../apps/desktop/src-tauri/src/automation.rs) |
+| Protobuf / gRPC 解码或描述符确认 | [共享解码器](../crates/protobuf/src/lib.rs) · [桌面命令](../apps/desktop/src-tauri/src/commands/protobuf.rs) · [MCP 工具](../crates/mcp-server/src/tools/protobuf.rs) | [存储](../crates/db/src/protobuf.rs) · [共享类型](../packages/shared-types/src/protobuf.ts) · [共享 hooks / 查询键](../apps/desktop/src/hooks/protobuf/) · [用户指南](../apps/desktop/user-guides/zh-CN/protobuf-grpc.md) |
 | 内置帮助 | [双语内容](../apps/desktop/user-guides/) → [清单与加载](../apps/desktop/src/features/docs/) | [文档页面](../apps/desktop/src/pages/docs/) · [双语消息](../apps/desktop/src/i18n/messages/) |
 
 ### Encrypted 分组数据的两条路径
@@ -934,8 +1090,10 @@ erDiagram
 ### 独立抓包进程
 
 - `aiproxy-capture` 不依赖 Tauri。显式数据目录的 `.aiproxy-headless` 标记隔离桌面启动时的会话清理，两个入口共用 `DataDirOwner` 文件锁。只有抓包进程执行建库和迁移；MCP 仍以只读方式打开 SQLite。桌面安装包通过 Tauri `externalBin` 附带同版本 CLI 并在设置诊断中显示其路径；`AIPROXY_MCP_PATH` 只覆盖 MCP sidecar，不改变 CLI 路径。CLI 仍只由用户在终端运行，桌面进程不启动它。
+- 独立运行与证据归因由 `aiproxy-db::capture_runs` 集中处理：抓包进程取得目录所有权后创建运行，ready 前转为 `running`，收到正常停止信号后先转为 `stopping`，监听关闭、写入任务排空并写完终态才由 CLI 标为 `completed`；失败标为 `failed`。异常退出留下活动状态，下一次取得所有权的进程将其标为 `interrupted`。会话在写入时通过 `capture_run_sessions` 固定归属，不能用开始/结束时间重算；删除会话级联清理归属。`aiproxy-capture verify` 只以只读连接读取 `completed` 运行，复用共享 JSONPath 解析，直接读取正文引用并验证完整、已解码的响应；它不发请求、不启动代理或执行规则。报告默认不复制响应字符串，不等于 MCP 的脱敏投影；它不回写数据库。
 - `aiproxy-capture-store` 在桌面和 CLI 间共享会话行、Body 外置与 WebSocket 转换。CLI 使用代理核心的回环监听入口，启用上游证书验证，不注册桌面规则、断点、IPC 或系统代理。写入任务依次保存握手与帧；停止时先关闭监听，再限时排空队列。
-- 独立模式由终端管理权限，MCP 仅查询本地历史和 `agent-status.json` 心跳；独立心跳以 `runtimeKind: "headless"` 标识来源，`appRunning: false` 仅表示桌面未运行，`capturing` 表示代理是否抓包。读取旧心跳时通过独立目录标记区分桌面进程。工具清单和时效见 `API_SPEC.md`。不开放 MCP 网络端口。
+- 桌面 ADB 快捷动作和 headless 的固定 ADB 子命令共用 `aiproxy-adb`：它集中解析设备与反向映射列表、调用 adb、识别 Android 权限拒绝，并只生成 AIProxy 需要的命令。`run --usb` 在代理绑定后创建 `adb reverse` 并写入设备代理，就绪事件仅在两步成功后发布；退出时先清除仍等于本次写入值的设备代理，排空代理，再对映射做尽力清理。删除前连续确认两次，观察到映射已变化就保留并告警；但 adb 只能按设备端口删除，没有原子 compare-and-remove，最终确认与删除之间的并发替换仍可能被删除，因此每次实际删除都会报告这一限制，删除后新出现的映射会保留并告警。领域层返回每项清理失败与告警，不把 list-then-remove 当作强所有权保证。
+- 独立模式由终端管理权限，MCP 查询本地历史和 `agent-status.json` 心跳；目录配置明确允许 `controlCapture` 时，它还可通过同目录的 `aiproxy-capture` 子进程启动/停止自己拥有的回环运行，控制只走标准输入输出，不开放 MCP 网络端口，也不接管终端的运行。子进程在 stdin 收到 `stop` 或 EOF 后走正常排空。独立心跳以 `runtimeKind: "headless"` 标识来源，`appRunning: false` 仅表示桌面未运行，`capturing` 表示代理是否抓包。读取旧心跳时通过独立目录标记区分桌面进程。工具清单和时效见 `API_SPEC.md`。
 
 ## 13. 目录职责说明
 
@@ -960,7 +1118,9 @@ erDiagram
 | [db](../crates/db/) | `aiproxy-db` | SQLite schema、迁移、查询、写入与 Body 存储 |
 | [capture-store](../crates/capture-store/) | `aiproxy-capture-store` | 桌面与独立抓包共用的会话行转换、Body 外置和 WebSocket 消息转换 |
 | [capture-cli](../crates/capture-cli/) | `aiproxy-capture` | 独立抓包入口、数据目录管理与抓包生命周期 |
+| [adb](../crates/adb/) | `aiproxy-adb` | 桌面与 headless 共用的 Android ADB 固定动作、设备校验、USB 反向转发与清理状态 |
 | [mcp-server](../crates/mcp-server/) | `aiproxy-mcp` | stdio 工具、查询、脱敏、审计与桌面控制客户端 |
+| [protobuf](../crates/protobuf/) | `aiproxy-protobuf` | 共享 Protobuf / gRPC 解码、descriptor 解析、分帧与解压、类型感知投影、终止状态与覆盖计算 |
 | [agent-control](../crates/agent-control/) | `aiproxy-agent-control` | 本地 IPC 协议、授权与控制操作的数据结构 |
 
 已删除的 `session-store`、`throttle-engine`、`exporter` 不再属于当前架构。后续不得仅为“预留”重新加入空壳 crate。
@@ -1089,7 +1249,7 @@ erDiagram
 
 - `proxy-core` 负责采集请求头、响应头、请求体、响应体和完整 timing
 - 代理捕获会话通过 `TimingConnector`（hyper）采集全部 7 个 timing 阶段，`timing_source` 标记为 `"proxy"`
-- Compose 发送的请求通过 `reqwest` 采集部分 timing（totalMs / waitingMs / responseReadMs），`timing_source` 标记为 `"compose"`
+- Compose 发送的请求通过 hyper 直连采集部分 timing（totalMs / waitingMs / responseReadMs），`timing_source` 标记为 `"compose"`
 - `desktop.commands` 通过 `get_session_detail` 暴露单条会话详情（含 `timingSource` 字段）
 - 前端 `Session Inspector Workspace` 按需查询详情，`WaterfallChart` 组件根据 `timingSource` 展示对应粒度的 timing 瀑布图
 
@@ -1115,10 +1275,44 @@ erDiagram
 
 - `docs/API_SPEC.md` — Tauri 命令、事件与数据模型契约
 - `docs/UI_GUIDELINES.md` — UI 规范与交互规则
-- `docs/DECISIONS/` — 架构决策记录（ADR-001 ~ ADR-005，清单见 `docs/DECISIONS/README.md`）
+- `docs/DECISIONS/` — 架构决策记录（清单见 `docs/DECISIONS/README.md`）
 
 ## Runtime Safety Constraints
 
 - Desktop shutdown must restore the previously captured system proxy snapshot before process exit.
 - Proxy runtime shutdown and system proxy restoration must run even when the user closes the window directly instead of clicking in-app stop controls.
 - Exit cleanup failures must be written to the structured desktop log for diagnosis.
+
+## 18. v0.15.0 P0 加固后的运行时约束
+
+后续版本沿用以下并发约束。
+
+- 监听器退出时，HTTP/1.1 和 HTTP/2 连接进入优雅关闭流程，请求入口再次检查监听器是否有效。HTTP/1.1 上游等待者按路由唤醒，取消时先关闭连接再释放租约，尚未完成上传的提前响应不得归还连接。
+- 已获准的会话批次与 WebSocket 写入持有生命周期锁直至写入和通知结束。采集器超时退出时，等待中的批次可以取消，已获准的批次仍与下一次清空、删除串行执行。
+- 桌面已迁移库用一次 JOIN 加载详情与摘要。失败详情单独限制为一批、总计 16 MiB 估算驻留量，超限后仍保留写入失败标记，直到记录被替换或移除。只读旧库沿用兼容查询。
+- 工作区编辑在数据库更新成功后才对运行时可见。证书变更单独串行化，平台信任命令限时执行，代理切换锁仅覆盖涉及运行时的变更。
+
+以下约束来自对 `docs/CODE_REVIEW_v0.15.0.md` 六项高影响问题及阶段 0 收尾（P1-1/P1-4/P1-5/O-4/O-8/O-9 与 P0-3 残余）的修复，后续改动必须保持：
+
+- **捕获队列字节预算**：`proxy-core` 为每个代理 server 的 session 与 WebSocket 捕获队列共享 `CaptureBudget`（默认 256 MiB，按 payload 驻留字节计；估算必须计入 trailers、`timing_source` 与 trace 结构体的内部字符串字节，不得只按结构体壳统计）。pending 捕获只用 `try_send`，准入时必须同时预留该会话 terminal 的字节额度（8–64 KiB，默认 64 KiB）与两个会话队列槽（pending 一条、terminal 一条）；预留不可用/预算满/队列满则直接丢弃 pending 并记结构化日志。**不变量：已入队 pending 的 terminal（`status_code>0` 或 `failure`）必然入队**——不再等待共享预算/队列，完整详情放不下时按确定性顺序降级为不带正文的终态记录（保留 session id、状态/失败标记，并补 `capture_terminal_unmarked` 兜底）；无 pending 预留的 terminal 仍最多等待 `TimeoutKind::CaptureSend`（100 ms），超时丢弃。`streaming` 的 completion 接收方消失时也必须补发 terminal，不得让 pending 悬空。`CaptureReceiver` 在消息离开队列时释放字节并归还会话槽；`ws_upgrade` 的 relay 必须走带预算的 `relay_websocket_frames_with_budget`，WS 共用字节预算但不占 session 预留。极端情况（进程崩溃/强杀、collector drain 超时 abort）仍可能留下 pending-only 行，未由该内存不变量覆盖。
+- **relay 有界写入**：CONNECT 盲转发与 WebSocket relay 的每次写都必须有进度感知的有界等待：一次写入无进展达到对应 idle 窗口即终止 relay 并释放连接 permit；持续有进展的慢写不能按整体墙钟时间误杀。`shutdown()`/Close 应答同样受该窗口约束。**预隧道写**（CONNECT 200 应答与纯文本错误响应）统一走 `write_pre_tunnel_bytes`：以 `TimeoutKind::PreTunnelWrite`（默认 30 s）为总上限，超时按写失败处理并释放连接 permit，不得无界挂起。
+- **SSE 流式与规则范围**：`Content-Type: text/event-stream` 且非 HEAD/1xx/204/304 的响应走流式。流式门控（`streaming::response_mode_for_request`）按规则分类：response 阶段仅响应头改写可流式（头在转发前修改）；body 字段改写（`fields`/`existingFields`）可流式并按完整 SSE 事件增量转换（支持 CRLF/LF/CR、多行 data、开头 UTF-8 BOM；末尾单独 CR 立即结束当前行并尽快交付已完成事件，跨分片配对 LF 原样保留以维持未改写事件字节一致；改写事件重建时整段统一换行风格，避免混合 CR/LF 与末尾空行合并吞掉事件边界；单事件 1 MiB 输入上限，超限后原样透出并停止改写；独立 1 MiB 改写产物上限，超限事件回退原样；无待处理事件数据时注释行（`: keepalive`）立即透传，跨分片 CRLF 注释行保持字节与心跳节奏；改写输出按字节/事件逐个在取得下游容量后解析并交付（`transform_partial`），避免整帧放大结果先全部进入内存）；响应弱网可流式（延迟/丢包在响应头前处理，带宽按帧在泵内整形，限速等待不参与下游停滞超时计时）；响应脚本、响应断点与 body `replace` 整段替换仍需完整正文并缓冲。压缩响应命中 body 字段改写时降级缓冲，按统一的 Content-Encoding 链解析（`content_encoding_chain`，兼容多行同名头）解码后按事件逐个累加改写并返回明文 SSE，累计输出超过 20 MiB 时保留原始响应与编码头并在 trace 记录跳过原因；解码失败时原样转发并记录明确的 skip 原因；缓冲 SSE 字段改写与流式路径复用同一事件改写器，保证多动作按事件原子回退、trace 计数与正文一致；trace 按动作是否实际改变字节分别统计采用改写、已是目标值未变化、因单事件超限回退原样的事件数，只有未改变任何字节时才保留原压缩正文/编码头/完整性 trailers；整体累计超限仅回滚正文改写，独立响应头动作（含同一规则内已执行的头动作）及其 trace 仍生效，且不发布未交付的字段 before/after diff；缓冲路径只选择一次匹配规则并延迟到最终头集合确定后执行一次头动作（正文改写时先清理上游遗留元数据，再执行头动作），使显式 ETag 等优先级、before 状态与规则到期判定与流式路径一致且不会重复执行；正文改写为明文输出时（流式字段改写、缓冲字段改写及 replace 整段替换），尝试设置非 identity `Content-Encoding` 的头动作都会在两条路径被跳过并在 trace 记录未重新编码原因；同一规则内只有 replace 动作会在预扫描阶段提前标记必产出明文，fields 动作不阻止前置头动作修正 Content-Encoding 以便正确解码输入；跨规则已设置的非 identity 编码头若被后续头动作覆盖或最终被明文输出清理，会记录对应 trace 位置并在响应结束后将该头动作标为未交付（仅该动作时规则汇总改为 skipped）；覆盖与明文清理使用不同的 trace 原因，同时保留真正无操作替换的原始完整性头；SSE 执行器执行头动作时复用同样的覆盖追踪，使明文与 SSE 两条路径的覆盖原因与汇总状态一致。gzip 解压使用 `MultiGzDecoder` 解码全部串联成员，避免多成员响应只保留首段。流式解析器尾部与 trailers 必须先排入 DATA 再排 trailers。发出响应头前，若可能执行 body 字段改写，先移除上游 `Content-Length`、`Content-Encoding`、`content-md5`、`digest`、`content-digest`、`repr-digest`、`ETag`，再执行响应头改写动作（显式设置保留，framing 头由响应构建重算）。流式路径逐帧转发、捕获改写后正文的前 20 MiB、结束或断开后异步发送终态会话（含响应改写/弱网 traces）；headers 发出后的上游错误只能中止下游 body 并记录失败，不能再改写成 502。流式 body 由独立后台泵任务（`StreamingBody` + 有界 16 帧下游通道）驱动并持有 h1 生命周期，空闲上限同时约束上游静默和下游不读：即使 hyper 因客户端停止读取而不再 poll 客户端 body，通道满/上游静默超过 `ResponseBodyReadIdle` 也会终止流、释放上游连接/池租约并记录终态（下游停滞记 `client_write_stalled`，上游静默记 `upstream_timeout`）；客户端断开记 `client_closed`。
+- **gRPC / gRPC-Web 流式与只读实时检视**：请求阶段 gate 允许时，gRPC 请求不受预读门槛影响，从首字节用 `StreamingRequestBody::from_start` 边转发边捕获；`RequestTeeBody` / `pump_stream` 将实际转发字节同步送入 `GrpcLiveTap`。`should_stream_response` 对 gRPC 响应放行 header-only 规则和响应弱网，但对命中 body 字段改写/脚本/断点/整段替换的响应保持缓冲，trailers-only 保持 HEADERS END_STREAM。流式 gRPC 等待响应头、上传安全网与响应泵使用共享 `GrpcActivity`（`TimeoutKind::GrpcIdle`，默认 10 分钟；仅双向都无数据进展才过期），下游完全停止读取的有界通道仍有 30 秒消费停滞上限。上游 HTTP/2 请求补齐 `TE: trailers`。`GrpcLiveStore` 仅桌面本地代理启用，每会话保留至多 256 帧 / 1 MiB、单帧 256 KiB、总共 32 个活动会话；帧结构快照不含载荷，单帧 Hex（前 1 KiB）/ 显式候选预览才按需读原始载荷。缓冲区只存在桌面进程内存，随流完成、清空/删除/淘汰/代理停止释放，不写库、不进 HAR / MCP / AI / 导出；完成后仍由已提交 completion 驱动离线解码。详见 §6.8 与 API 规范 6.15。
+- **HTTP/2 正文改写与响应 trailers**：HTTP/2 与 HTTP/1.1 都支持请求/响应正文改写，改写后由 hyper 重算 framing。上游响应 trailers 在缓冲与流式路径都会以原始 `HeaderMap` 捕获进 `UpstreamResponse.trailers`（转发保留原始字节，会话展示单独转换为 `ProxyHeaderEntry`）；转发前对两种协议统一执行合法性过滤（移除伪头、逐跳/连接字段、路由/认证/载荷控制字段与非法头名值，保留 `grpc-status` 等），正文被改写时移除 `content-md5`/`digest`/`content-digest`/`repr-digest`/`etag`/`signature`/`signature-input` 等完整性字段。HTTP/2 直接转发；HTTP/1.1 仅当客户端请求带 `TE: trailers` 时转发，且 `Trailer` 声明必须在 `build_hyper_response_from_upstream` 的 hop-by-hop 过滤之后仅对协商客户端追加（流式路径依据上游 `Trailer` 声明预先生成，缓冲路径按实际转发名生成），未协商或未声明时仅会话捕获并记录原因；会话捕获保留全部合法已捕获字段，不因下游声明名单或 `TE` 协商而缩减。
+- **响应临时文件**　`aiproxy-response-spool` 按进程创建带锁目录。Unix 目录权限为 0700，文件为 0600。每个进程默认上限 1 GiB，分块写入前增量预留，释放文件时归还配额。启动时只回收能成功取得所有权锁的遗留实例。创建文件时校验目录所有权，目录失效后换用新目录，旧响应继续持有各自的锁。每隔至少 5 分钟在创建文件时检查本实例目录，清理超过 6 小时且未登记为活动响应的文件。
+- **系统代理生命周期锁与失败安全**：`start`/`stop`/`enable` 与退出清理按 `proxy_op_lock → system_proxy_op_lock` 顺序串行化；独立 `disable` 只取 `system_proxy_op_lock`。退出清理对两把锁各等待最多 5 秒，超时记 error 后 best-effort 继续恢复（平台 restore 命令自身无独立超时）；连 `proxy_op_lock` 都未取得时（in-flight enable 可能晚到 apply），恢复成功后必须**保留 pending 快照**并返回 `RestoredPendingRetained`，不得清除唯一恢复路径。KDE 读取原配置必须区分命令失败/非零退出、键缺失（sentinel）与空值：任何读取失败都中止 enable，绝不能在 restore 时删除用户原键；apply 失败且回滚成功才清理 pending，回滚/重试失败则保留 pending 与 warning；disable/退出恢复成功但 pending 清除失败必须携带/记录 `systemProxyRecoveryWarning`。启动恢复前校验 schema/platform/`captured_at`（拒绝非法或超前 >24h 的未来时间）并跳过 `invalidated` 记录，校验失败不得调用平台 restore。
+- **摘要缓存与淘汰**　`SessionCache` 用 `HashMap` 按 ID 更新摘要，`VecDeque` 保存首次加入顺序。批量写入直接取回淘汰的摘要，只检查这些 ID 是否在同批重新加入。普通写入无需克隆全部历史。淘汰提交失败时把摘要恢复到队首并重发 `session-upsert`，下次写入重试。
+- **定向删除**　`delete_sessions_except` 在会话生命周期锁内核对保留目标的缓存与数据库记录，缺失时返回 `SESSION_NOT_FOUND`。定向删除和淘汰在 SQLite 提交成功后才清理正文、发出移除事件，并记住已删除且仍在等待终态的 ID。迟到的终态被丢弃后释放对应 ID。其他请求继续写入。定向删除提交后正文清理失败返回 `BODY_DELETE_FAILED` 和 `sessionsDeleted=true`。
+- **全量清空**　代理在首次捕获时记录进程内单调递增的代数，同一会话的 pending 和终态共用该值，终态出队后释放记录。桌面端在生命周期锁内推进代数并先发 `sessions-cleared`。会话及测试时间线在同一 SQLite 事务内清理，提交后才采用新代数作为最低可接受值并回收正文。提交后发出 `sessions-clear-committed`，前端释放回滚快照。事务失败时通过 `sessions-restored` 恢复缓存、容器归属、标记、排序和已知完成序号，继续接受前一代消息。采集器对跨代批次逐项过滤，避免按等待消息时的代数丢弃整批。
+- **WebSocket 消息**　握手与帧通过不同通道传递。若父会话未就绪，桌面采集器先分批处理接收该帧时已经排队的会话。容量为 64 的写入队列按接收顺序消费帧，在生命周期锁内核对父会话、提交帧并发出 `ws-message`。正常停止时排空队列，强制停止时随采集器取消写入循环。 前端合并快照和后续事件时按帧 ID 去重。
+- **活动工作区贯穿前端**：Rules/Throttling 的列表、保存、删除、批量更新、新建草稿与缓存键均显式使用 `useActiveWorkspaceId()`（`activeWorkspaceId ?? "default"`）；切换工作区/Agent 修改工作区后必须失效全部 workspace-scoped 查询前缀。共享的 query key 位于 `src/lib/workspace-query-keys.ts`，活动工作区 hook 位于 `src/hooks/use-active-workspace.ts`，避免新增 feature 间依赖。导入预览在打开文件时捕获目标工作区并作为 prop 传入（页面常驻挂载时不得在组件挂载时冻结工作区）；跨工作区导入的 throttle profile 只在目标工作区已存在时保留 id，否则生成新 id 并重映射规则，未导入/保存失败/目标不存在的 profile 所依赖规则不得保存为悬空引用（`planImportedThrottleImport`）。弱网运行统计（Hits/Drops/Delay）是进程级累计、无工作区维度，使用单一全局缓存键 `THROTTLE_STATS_QUERY_KEY`，不放进 workspace-scoped key 集合；Throttling 页明确标注该口径。工作区切换导致的编辑器重置必须通过页面公告（`useWorkspaceSwitchNotice`）告知用户，不得静默丢弃草稿；断点规则与工作区无关，不得纳入 `key={activeWorkspaceId}` 重挂载范围。
+- **会话派生缓存一致性（0-D）**：clear/delete/import 必须推进 `["sessions"]` 列表 generation（同步取消在途列表请求，旧响应返回空快照/旧代标记），并在完成后清理 `["insights"]`；`sessions-removed`/`sessions-restored` 同样推进/标记 generation。缓存上限淘汰发出的 `session-remove` 只能清 insights 与移除该行，**不得递增列表 generation 或取消在途列表请求**；已淘汰 id 通过 session tombstone 从延迟列表响应与页面 seed 中过滤。`["sessions"]` 禁用 structural sharing 以保留 generation 标记，并用最新接受快照内容兜底；页面 stale 重试按 generation 记录并允许再次变化/失败后重试。无 active session 时 Insights 强制空结果，不沿用 `keepPreviousData` 旧数据；HAR 导入最多保留 100 条导入会话，超出时淘汰 id 必须同时从 query cache、detail cache、容器 store、选中状态和页面树移除。共享 helper 位于 `src/lib/session-cache.ts`，避免新增 feature 间依赖。
+- **键盘与可访问性（0-E）**：会话树使用单一 `Tab` 入口 + `role="tree"`/`treeitem` + `aria-activedescendant`；`↑/↓/Home/End` 遍历全部可见行（host、branch、Encrypted 分组、会话叶与加密隧道），`Enter/Space` 切换展开或选择，`←/→` 折叠/展开或移到父/首子行，并用 `virtualizer.scrollToIndex` 滚动目标行，禁止依赖 rAF 查询 DOM。loading/空态/Alert 不得作为 `role="tree"` 的子节点。WS Messages 的选中项只从 filtered 列表解析；筛选隐藏选中项时清空选择并显示筛选空态/清除筛选；WS 行可键盘激活；虚拟窗口卸载选中行时必须仍有可 Tab 进入的已挂载 option。所有可见复制操作走统一 `copyText` helper，只有剪贴板写入成功才提示成功，缺失 API/拒绝必须提示失败并记录日志。
+- **IPC 会话读取错误语义（O-4）**：`load_session_detail_for_ipc` / `load_session_summary_for_ipc` 只在真正无行时返回 `Ok(None)`；DB 查询、IO 或行内 JSON 字段（headers/cookies/query、body ref、timing、trailers）解码失败必须返回 `Err`（`INTERNAL_ERROR`，锁 poison 仍 `DB_POISONED`）。`get_session_detail` / `get_session_detail_content` 只有 `Ok(None)` 才返回 `SESSION_NOT_FOUND`；损坏行与 DB 失败不得伪装成不存在，导出/批量读取按 `Err` 计入 failed 而非 missing/skipped。
+- **大上传流式透传（P1-2）**：请求体读取前按规则快照 gate（`request_body_mode_for_request`）：任一匹配的请求阶段 rewrite / Map Local / request script / request breakpoint / request throttle、**任意 response 阶段 script**（`onResponse` 可读取请求体）或 WS upgrade 必须走完整缓冲（`Limited(20 MiB)`，超限 413 并带原因）；其余走 `StreamTee`，`Content-Length > 20 MiB` 时首字节即流式转发，chunked/未知长度先预取至 20 MiB 后流式交接；允许流式的 gRPC 请求例外，始终从首字节转发，不等待 EOF/20 MiB 预读。捕获只保留前 20 MiB，`truncated=true`；完整流式上传的 `sizeBytes` 为客户端总大小，部分/未完成上传保留实际已读字节，仅“body 完全未 poll 上游即提前响应”时以声明的 `Content-Length` 回退 `sizeBytes`，且 `truncated` 在未完成或声明长度大于已捕获时置真；零字节前缀但 truncated 且 size>0 仍产出空内容的 `requestBody` 供 UI/Repeat 识别。内存上界约 20 MiB 前缀 + 单帧（chunked handoff 瞬时约 2×前缀）。h1/h2 共用入口 send-meta 快照与两阶段超时：body 阶段为 `ClientBodyRead` 停滞（408 + 已转发前缀）＋ `ClientBodyRead+UpstreamRequest` 组合安全网；普通请求 body 干净完成后重新获得完整 `UpstreamRequest` 预算等待响应头（不得与 body 超时叠加放大），流式 gRPC 则继续使用共享 `GrpcIdle` 双向空闲预算；h2 流式 body 不重试。上游早响应按上述元数据口径收尾，不得当作完整/无 body；捕获 pending/terminal 仍走既有预算与终止态规则。
+- **命令异步边界（P1-3）**：所有做 DB/文件/子进程/网络/大 JSON/CPU 重活的 Tauri 命令必须是 `async fn` 并经 `run_blocking_command` 下放；仅纯内存/极短 getter 可保留同步并进入 `scripts/sync-command-allowlist.json`。`apps/desktop/src-tauri/src/commands/sync_command_audit_tests.rs` 与 `scripts/check-sync-commands.mjs`（CI verify 步骤）共同执行 allowlist 与阻塞 token 门禁；新增同步命令或 allowlist 陈旧会使门禁失败。命令名、输入/输出/错误 JSON、事件顺序与系统代理锁序不得因迁移改变；`compose` 的 multipart 文件构建/base64 解码同样在 blocking 线程执行。
+- **MCP 读取字节预算与权限（P1-6/O-1）**：`get_websocket_messages`、`get_session_fields` 与 `get_session_body(part="both")` 必须在查询/组装阶段按 `maxResponseBytes` 预算早停：WS 先取元数据与 payload 字节长度，仅在剩余预算内按 UTF-8 安全前缀读取/脱敏，截断用 `payloadTruncated/payloadTruncatedReason/payloadReturnedBytes` 与 `meta.truncatedReason="responseBudget"`，并置 `redactionDegraded=true`——截断前缀不得整文档结构化脱敏，可见尾部切在未闭合字符串/裸词元中间时必须以 `[REDACTION_TAIL_MASKED]` 掩码收尾，避免敏感值前半段泄露；`nextCursor` 指向最后返回项之后；fields 预算停止返回 `data.hasMore=true` + `data.nextSessionIndex`（本次 `sessionIds` 续查下标），抽取限额用 `omittedByResultLimit`/`resultLimit`；最小项都放不下才顶层 `RESULT_TOO_LARGE`。所有正文/字段读取模式统一要求 `readSessions` + `readBodies`，raw/base64 另需 `readRawBodies`（保留临时授权流程）；`get_websocket_messages` 仍只要求 `readWebSocket`。
+- **WS 大帧与导出预算（P1-6）**：WS 消息面板格式化结果必须单次计算并复用；Hex 视图只对显示预算（当前 32,768 行/512 KiB）生成前缀与计数，不构造完整 hex 字符串常驻，DOM 继续使用虚拟窗口；复制时再按需生成完整 hex（`formatHexDumpAsync` 分块生成、块间让出主线程，进行中禁用复制按钮，输出与同步版逐字节一致），保证复制内容完整并显示截断提示。HAR 导出不得把整批大 Body 预先全部写入 QueryCache：按批惰性加载，每个方向只取 text 或 base64 一种表示（非文本回退 base64，不请求 raw/不写缓存），序列化后释放引用；每 Body 20 MiB 导出预算按 UTF-8/base64 安全截断并在 HAR `comment` 标明截断/捕获截断；输出紧凑 JSON（合法 HAR 1.2）。`getBodyText` 只返回 `inlineText`，不得将 base64 经 Latin-1 转字符串作为文本；二进制保存/复制需要原始字节路径。
+- **Repeat 防重入与二进制正文（P1-7）**：Repeat 按源 `session.id` 维护进程内在途锁（并纳入首击生成的 pending session 别名），进行中禁用 Repeat 按钮/菜单；请求结束、失败、取消或 truncated 拒绝时释放锁。捕获正文 `truncated=true` 时拒绝 Repeat。`ComposedRequestInput.bodyBase64` 经 Rust 解码后走原始字节 `send_direct_request_bytes`，不得经 UTF-8/Latin-1 往返；解码前按编码长度预估并拒绝超过 64 MiB 的载荷（`INVALID_INPUT`），HAR 导入单条正文同样受 64 MiB 预算约束（超限以 `bodyTooLarge` + 条目号拒绝）；由捕获的已解码正文重放/载入 Compose 时剥离 `Content-Length`、`Transfer-Encoding` 与过期的 `Content-Encoding`（及失真校验头），保留 `Content-Type`，长度由发送层按真实字节重算。base64-only/非文本请求在 Compose 中只读并原样发送，不显示可编辑文本。
+- **运行时契约（P1-8/O-7）**：Agent Access、Automation、Workspace/Proxy Status、WS 消息/连接状态、Agent grant/control 事件与证书状态/诊断的 IPC 边界必须有运行时 parser/guard；禁止裸 `invoke<T>`/`as T` 将未知载荷送入 UI。坏/缺字段/旧枚举按命令返回结构化错误或按事件跳过并记录有界告警（不回显全量敏感载荷）；可选字段按显式缺省/合法/非法处理。共享 fixture 位于 `packages/shared-types/src/contract-fixtures/`，关键 DTO 的 TS parser 测试需与 Rust 序列化形状对齐；`SessionDetailPayload.failure` 等 Rust→TS 漂移需契约测试捕获。
+- **TLS 信任三态与 CA 私钥 ACL（O-2/O-3）**：平台信任探测必须返回 `TrustStatus::{Trusted, NotTrusted, Unknown(TrustProbeError)}`（命令/权限/读取失败为 Unknown，不折叠为明确未信任）；只有明确 NotTrusted 才驱动安装/信任流程，Unknown 在证书页/诊断/SetupWizard/状态栏显示“无法验证+原因+重试”，不提示重装。Rust `CertificateStatus`/`SetupDiagnostic`/`CertificateStateSnapshot` 透传 `trustCheckFailed`/`trustError`，代理验证 Unknown 用 `CERTIFICATE_TRUST_CHECK_FAILED`。Windows CA 私钥与目录写入/加固必须显式收紧为当前用户 owner-only（先清旧显式 ACE，再禁继承仅授权 owner），任何 ACL 失败 fail-closed、清理本次产物并结构化报错；Unix 保持 0600/0700。

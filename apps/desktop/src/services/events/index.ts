@@ -1,21 +1,30 @@
 import { listen } from "@tauri-apps/api/event";
 import {
+  coerceAppError,
+  GRPC_CLIENT_EVENT_NAME,
+  isRecord,
+  isSessionsClearedEvent,
+  parseAgentGrant,
   type AgentGrant,
-  isWsConnectionStatusEvent,
-  isWsMessage,
   parseEncryptedTunnelRemovedIds,
+  parseGrpcClientEvent,
   parseEncryptedTunnelSummary,
   parseAgentControlActionEvent,
   parseAutomationChangedEvent,
   parseBreakpointHit,
   parseBreakpointReleased,
+  parseSessionCompletionRecord,
   parseSessionSummary,
+  parseWsConnectionStatusEvent,
+  parseWsMessage,
   type AgentControlActionEvent,
+  type GrpcClientEvent,
   type AutomationChangedEvent,
   type BreakpointHit,
   type BreakpointReleased,
   type EncryptedTunnelSummary,
   type SessionRemoveEvent,
+  type SessionCompletionRecord,
   type SessionUpsertEvent,
   type WsConnectionStatusEvent,
   type WsMessage,
@@ -37,6 +46,10 @@ function payloadPreview(payload: unknown): string {
   return serialized.length > 200 ? `${serialized.slice(0, 197)}...` : serialized;
 }
 
+function failureReason(error: unknown): string {
+  return coerceAppError(error).message || String(error);
+}
+
 export type MenuEventPayload = {
   menuId: string;
 };
@@ -48,14 +61,18 @@ export function onMenuEvent(callback: (payload: MenuEventPayload) => void): Prom
 
   return listen<unknown>("menu-event", (event) => {
     try {
-      const payload = event.payload as Record<string, unknown>;
-      if (typeof payload.menuId === "string") {
+      const payload = event.payload;
+      if (isRecord(payload) && typeof payload.menuId === "string" && payload.menuId.length > 0) {
         callback({ menuId: payload.menuId });
+      } else {
+        logDevWarn("events", "menu_event_parse_failed", {
+          payload: payloadPreview(event.payload),
+        });
       }
     } catch (error) {
       // L6: surface malformed events to the dev log instead of silently
       // dropping them, so a backend/backend-shape regression is diagnosable.
-      logDevWarn("events", "menu_event_parse_failed", { error: String(error) });
+      logDevWarn("events", "menu_event_parse_failed", { error: failureReason(error) });
     }
   });
 }
@@ -72,7 +89,7 @@ export function onBreakpointHit(callback: (hit: BreakpointHit) => void): Promise
     } catch (error) {
       // L6: a silently-swallowed breakpoint hit would leave an interception
       // stuck with no UI feedback and no log; surface it instead.
-      logDevWarn("events", "breakpoint_hit_parse_failed", { error: String(error) });
+      logDevWarn("events", "breakpoint_hit_parse_failed", { error: failureReason(error) });
     }
   });
 }
@@ -94,7 +111,7 @@ export function onBreakpointReleased(
       const released = parseBreakpointReleased(event.payload);
       callback(released);
     } catch (error) {
-      logDevWarn("events", "breakpoint_released_parse_failed", { error: String(error) });
+      logDevWarn("events", "breakpoint_released_parse_failed", { error: failureReason(error) });
     }
   });
 }
@@ -111,7 +128,7 @@ export function onSessionUpsert(
       callback(parseSessionSummary(event.payload));
     } catch (error) {
       // L6: surface malformed session-upsert events rather than dropping them.
-      logDevWarn("events", "session_upsert_parse_failed", { error: String(error) });
+      logDevWarn("events", "session_upsert_parse_failed", { error: failureReason(error) });
     }
   });
 }
@@ -123,7 +140,7 @@ export function onSessionRemove(
     return Promise.resolve(() => {});
   }
 
-  return listen<string>("session-remove", (event) => {
+  return listen<unknown>("session-remove", (event) => {
     if (typeof event.payload === "string" && event.payload.length > 0) {
       callback(event.payload);
     } else {
@@ -136,23 +153,45 @@ export function onSessionRemove(
 }
 
 /**
+ * Fired only after a session's terminal detail and its `session_completions`
+ * row have been committed. The payload is the committed record itself; callers
+ * must not infer completion from `session-upsert` or `finished_at` instead.
+ */
+export function onSessionCompleted(
+  callback: (record: SessionCompletionRecord) => void,
+): Promise<Unlisten> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {});
+  }
+
+  return listen<unknown>("session-completed", (event) => {
+    try {
+      callback(parseSessionCompletionRecord(event.payload));
+    } catch (error) {
+      logDevWarn("events", "session_completed_parse_failed", {
+        error: failureReason(error),
+        payload: payloadPreview(event.payload),
+      });
+    }
+  });
+}
+
+/**
  * The backend sends the cutoff it recorded for the clear operation. Callers
  * must use that value for ordering, not the time at which this event reaches
  * the webview.
  */
 export function onSessionsCleared(
-  callback: (encryptedTunnelCutoff: string) => void,
+  callback: (encryptedTunnelCutoff: string, importCutoff?: number) => void,
 ): Promise<Unlisten> {
   if (!isTauriRuntime()) {
     return Promise.resolve(() => {});
   }
 
   return listen<unknown>("sessions-cleared", (event) => {
-    const payload = event.payload as { encryptedTunnelCutoff?: unknown } | null;
+    const payload = event.payload;
     const cutoff =
-      typeof payload === "object" &&
-      payload !== null &&
-      typeof payload.encryptedTunnelCutoff === "string"
+      isRecord(payload) && typeof payload.encryptedTunnelCutoff === "string"
         ? payload.encryptedTunnelCutoff
         : "";
     if (!cutoff) {
@@ -160,8 +199,22 @@ export function onSessionsCleared(
         payload: payloadPreview(event.payload),
       });
     }
-    callback(cutoff);
+    if (isSessionsClearedEvent(payload) && payload.importCutoff !== undefined) {
+      callback(cutoff, payload.importCutoff);
+    } else if (isRecord(payload) && payload.importCutoff !== undefined) {
+      // A malformed desktop cutoff must never broaden a clear to all imports.
+      logDevWarn("events", "sessions_cleared_invalid_import_cutoff", {});
+      callback(cutoff, 0);
+    } else {
+      callback(cutoff);
+    }
   });
+}
+
+/** Only emitted after the SQLite clear commits, including body cleanup errors. */
+export function onSessionsClearCommitted(callback: () => void): Promise<Unlisten> {
+  if (!isTauriRuntime()) return Promise.resolve(() => {});
+  return listen<null>("sessions-clear-committed", () => callback());
 }
 
 /**
@@ -192,7 +245,7 @@ export function onSessionsRestored(
       } catch (error) {
         // L6: keep the valid entries; one bad row must not drop the whole list.
         logDevWarn("events", "sessions_restored_entry_parse_failed", {
-          error: String(error),
+          error: failureReason(error),
         });
       }
     }
@@ -205,7 +258,7 @@ export function onSessionsRemoved(callback: (ids: string[]) => void): Promise<Un
     return Promise.resolve(() => {});
   }
 
-  return listen<string[]>("sessions-removed", (event) => {
+  return listen<unknown>("sessions-removed", (event) => {
     if (
       Array.isArray(event.payload) &&
       event.payload.every((id) => typeof id === "string" && id.length > 0)
@@ -233,7 +286,9 @@ export function onEncryptedTunnelUpsert(
     try {
       callback(parseEncryptedTunnelSummary(event.payload));
     } catch (error) {
-      logDevWarn("events", "encrypted_tunnel_upsert_parse_failed", { error: String(error) });
+      logDevWarn("events", "encrypted_tunnel_upsert_parse_failed", {
+        error: failureReason(error),
+      });
     }
   });
 }
@@ -262,8 +317,9 @@ export function onWsMessage(callback: (message: WsMessage) => void): Promise<Unl
   }
 
   return listen<unknown>("ws-message", (event) => {
-    if (isWsMessage(event.payload)) {
-      callback(event.payload);
+    const message = parseWsMessage(event.payload);
+    if (message) {
+      callback(message);
     } else {
       // L6: a silently-dropped message loses captured WS traffic with no trace.
       logDevWarn("events", "ws_message_parse_failed", {
@@ -273,10 +329,37 @@ export function onWsMessage(callback: (message: WsMessage) => void): Promise<Unl
   });
 }
 
+export function onGrpcClientEvent(callback: (event: GrpcClientEvent) => void): Promise<Unlisten> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {});
+  }
+
+  return listen<unknown>(GRPC_CLIENT_EVENT_NAME, (event) => {
+    try {
+      callback(parseGrpcClientEvent(event.payload));
+    } catch (error) {
+      // Do not log the raw payload: active calls carry request/response data.
+      logDevWarn("events", "grpc_client_event_parse_failed", { error: failureReason(error) });
+    }
+  });
+}
+
 export type SystemProxyWarningPayload = {
   reason: string;
   error: string;
 };
+
+/**
+ * Runtime guard for the `system-proxy-warning` event payload. Returns null so
+ * the listener can skip malformed payloads and log a warning instead of
+ * surfacing an empty banner or throwing inside the event callback.
+ */
+export function parseSystemProxyWarningPayload(value: unknown): SystemProxyWarningPayload | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.reason !== "string" || value.reason.length === 0) return null;
+  if (typeof value.error !== "string") return null;
+  return { reason: value.reason, error: value.error };
+}
 
 export function onAgentControlAction(
   callback: (event: AgentControlActionEvent) => void,
@@ -300,11 +383,11 @@ export function onAgentControlAction(
 export function onAgentGrantRequested(callback: (grant: AgentGrant) => void): Promise<Unlisten> {
   if (!isTauriRuntime()) return Promise.resolve(() => {});
   return listen<unknown>("agent-access-grant-requested", (event) => {
-    const payload = event.payload as AgentGrant | null;
-    if (payload && typeof payload === "object" && typeof payload.id === "string") {
-      callback(payload);
-    } else {
+    try {
+      callback(parseAgentGrant(event.payload));
+    } catch (error) {
       logDevWarn("events", "agent_grant_requested_parse_failed", {
+        error: failureReason(error),
         payload: payloadPreview(event.payload),
       });
     }
@@ -314,11 +397,11 @@ export function onAgentGrantRequested(callback: (grant: AgentGrant) => void): Pr
 export function onAgentGrantChanged(callback: (grant: AgentGrant) => void): Promise<Unlisten> {
   if (!isTauriRuntime()) return Promise.resolve(() => {});
   return listen<unknown>("agent-access-grant-changed", (event) => {
-    const payload = event.payload as AgentGrant | null;
-    if (payload && typeof payload === "object" && typeof payload.id === "string") {
-      callback(payload);
-    } else {
+    try {
+      callback(parseAgentGrant(event.payload));
+    } catch (error) {
       logDevWarn("events", "agent_grant_changed_parse_failed", {
+        error: failureReason(error),
         payload: payloadPreview(event.payload),
       });
     }
@@ -358,9 +441,9 @@ export function onSystemProxyWarning(
   }
 
   return listen<unknown>("system-proxy-warning", (event) => {
-    const payload = event.payload as Record<string, unknown> | null;
-    if (payload && typeof payload.reason === "string" && typeof payload.error === "string") {
-      callback({ reason: payload.reason, error: payload.error });
+    const warning = parseSystemProxyWarningPayload(event.payload);
+    if (warning) {
+      callback(warning);
     } else {
       // L6: surface malformed events instead of dropping the only signal that
       // the OS proxy settings may be stale.
@@ -379,8 +462,9 @@ export function onWsConnectionStatus(
   }
 
   return listen<unknown>("ws-connection-status", (event) => {
-    if (isWsConnectionStatusEvent(event.payload)) {
-      callback(event.payload);
+    const status = parseWsConnectionStatusEvent(event.payload);
+    if (status) {
+      callback(status);
     } else {
       // L6: a dropped status event would leave the UI stuck on a stale state.
       logDevWarn("events", "ws_connection_status_parse_failed", {

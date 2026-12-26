@@ -2,6 +2,7 @@ import type { SessionSummary } from "@aiproxy/shared-types";
 
 import { enMessages } from "@/i18n/messages/en";
 import { isClientCancelledStatus } from "./components/session-inspector.helpers";
+import type { SessionListOptions } from "./session-containers.helpers";
 import { isWebSocketSessionProtocol } from "./session-protocol.helpers";
 
 export type SessionExplorerResourceKind =
@@ -21,6 +22,8 @@ export type SessionExplorerResourceKind =
 
 export type SessionPathLeaf = {
   kind: "leaf";
+  pinned?: boolean;
+  marked?: boolean;
   searchText: string;
   segmentLabel: string;
   session: SessionSummary;
@@ -53,6 +56,7 @@ export type SessionHostGroup = {
 
 type BuildSessionHostGroupsOptions = {
   focusedHosts?: Iterable<string>;
+  listOptions?: SessionListOptions | undefined;
   unfocusedLabel?: string;
 };
 
@@ -84,7 +88,7 @@ export function buildSessionHostGroups(
 
   const normalizedFocusedHosts = normalizeOptionalHosts(options.focusedHosts);
   const hostGroups = Array.from(groupsByHost.entries()).map(([host, groupedSessions]) =>
-    createHostGroup(host, groupedSessions, normalizedFocusedHosts.has(host)),
+    createHostGroup(host, groupedSessions, normalizedFocusedHosts.has(host), options.listOptions),
   );
 
   if (normalizedFocusedHosts.size === 0) {
@@ -213,6 +217,137 @@ export function collectVisibleSessionIds(
   }
 
   return ids;
+}
+
+export type SessionExplorerKeyboardDirection = "down" | "end" | "home" | "up";
+
+export type SessionExplorerKeyboardExpandableKind = "branch" | "encrypted-group" | "host";
+
+type SessionExplorerKeyboardEntryBase = {
+  /** ARIA tree level (1 = host / Encrypted group row). */
+  level: number;
+  /** Flattened index in the renderer's visible rows. */
+  rowIndex: number;
+  /** Stable identity for active-row tracking across expand/collapse relayouts. */
+  rowKey: string;
+};
+
+export type SessionExplorerKeyboardExpandableEntry = SessionExplorerKeyboardEntryBase & {
+  expandKey: string;
+  expanded: boolean;
+  kind: SessionExplorerKeyboardExpandableKind;
+};
+
+export type SessionExplorerKeyboardLeafEntry = SessionExplorerKeyboardEntryBase & {
+  kind: "leaf";
+  sessionId: string;
+};
+
+export type SessionExplorerKeyboardTunnelEntry = SessionExplorerKeyboardEntryBase & {
+  kind: "encrypted-tunnel";
+  tunnelKey: string;
+};
+
+/**
+ * A keyboard-traversable explorer row paired with its index in the flattened
+ * `visibleRows` list rendered by the virtualizer. Expandable rows (hosts,
+ * branches, Encrypted groups) are part of the tree keyboard traversal too, so
+ * keyboard users can expand/collapse them without a pointer. Keeping the row
+ * index here lets navigation scroll to the exact virtual row instead of looking
+ * it up in the DOM (off-screen rows are not mounted).
+ */
+export type SessionExplorerKeyboardEntry =
+  | SessionExplorerKeyboardExpandableEntry
+  | SessionExplorerKeyboardLeafEntry
+  | SessionExplorerKeyboardTunnelEntry;
+
+export type SessionExplorerKeyboardSelection = {
+  encryptedTunnelKey?: string | undefined;
+  sessionId?: string | undefined;
+};
+
+export function findSessionExplorerKeyboardEntry(
+  entries: readonly SessionExplorerKeyboardEntry[],
+  selection: SessionExplorerKeyboardSelection,
+): SessionExplorerKeyboardEntry | undefined {
+  return entries.find((entry) => {
+    if (entry.kind === "leaf") {
+      return entry.sessionId === selection.sessionId;
+    }
+
+    if (entry.kind === "encrypted-tunnel") {
+      return entry.tunnelKey === selection.encryptedTunnelKey;
+    }
+
+    return false;
+  });
+}
+
+export function resolveSessionExplorerKeyboardEntry(
+  entries: readonly SessionExplorerKeyboardEntry[],
+  currentIndex: number,
+  direction: SessionExplorerKeyboardDirection,
+): SessionExplorerKeyboardEntry | undefined {
+  if (entries.length === 0) {
+    return undefined;
+  }
+
+  let nextIndex: number;
+
+  if (direction === "home") {
+    nextIndex = 0;
+  } else if (direction === "end") {
+    nextIndex = entries.length - 1;
+  } else if (currentIndex === -1) {
+    nextIndex = 0;
+  } else if (direction === "down") {
+    nextIndex = Math.min(currentIndex + 1, entries.length - 1);
+  } else {
+    nextIndex = Math.max(currentIndex - 1, 0);
+  }
+
+  return entries[nextIndex];
+}
+
+/**
+ * Parent row for ArrowLeft: nearest preceding row with a smaller tree level.
+ * Works for leaves (parent branch/host), encrypted tunnels (Encrypted group)
+ * and collapsed branches (parent host/path branch).
+ */
+export function getSessionExplorerParentEntry(
+  entries: readonly SessionExplorerKeyboardEntry[],
+  currentIndex: number,
+): SessionExplorerKeyboardEntry | undefined {
+  const current = entries[currentIndex];
+  if (!current) {
+    return undefined;
+  }
+
+  for (let index = currentIndex - 1; index >= 0; index -= 1) {
+    const candidate = entries[index];
+    if (candidate && candidate.level < current.level) {
+      return candidate;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * First child row for ArrowRight on an expanded row: the immediately following
+ * entry when it is one tree level deeper.
+ */
+export function getSessionExplorerFirstChildEntry(
+  entries: readonly SessionExplorerKeyboardEntry[],
+  currentIndex: number,
+): SessionExplorerKeyboardEntry | undefined {
+  const current = entries[currentIndex];
+  const next = entries[currentIndex + 1];
+  if (!current || !next || next.level <= current.level) {
+    return undefined;
+  }
+
+  return next;
 }
 
 /**
@@ -520,6 +655,7 @@ function createHostGroup(
   host: string,
   groupedSessions: SessionSummary[],
   isFocused: boolean,
+  options?: SessionListOptions,
 ): SessionHostGroup {
   const orderedSessions = [...groupedSessions];
 
@@ -533,7 +669,7 @@ function createHostGroup(
     searchText: buildSearchText(host),
     sessions: orderedSessions,
     totalCount: orderedSessions.length,
-    tree: buildPathTree(orderedSessions),
+    tree: buildPathTree(orderedSessions, options),
   };
 }
 
@@ -554,7 +690,10 @@ function createAggregateGroup(groups: SessionHostGroup[], label: string): Sessio
   };
 }
 
-function buildPathTree(sessions: SessionSummary[]): SessionPathNode[] {
+function buildPathTree(
+  sessions: SessionSummary[],
+  options?: SessionListOptions,
+): SessionPathNode[] {
   const root: MutablePathBranch = {
     children: new Map<string, MutablePathBranch>(),
     leaves: [],
@@ -614,15 +753,33 @@ function buildPathTree(sessions: SessionSummary[]): SessionPathNode[] {
     currentNode.leaves.push(session);
   }
 
-  return materializePathNodes(root);
+  return materializePathNodes(root, options);
 }
 
-function materializePathNodes(branch: MutablePathBranch): SessionPathNode[] {
+/** Compare UTC milliseconds separately from the RFC 3339 sub-millisecond
+ * fraction. Combining nanoseconds with the Unix epoch would lose precision. */
+function startTimeParts(value: string) {
+  // WebViews differ when Date.parse sees more or fewer than three digits.
+  // Normalize the millisecond part and compare the next six digits separately.
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d+)(Z|[+-]\d{2}:\d{2})$/i.exec(value);
+  if (!parts) return { milliseconds: Date.parse(value) || 0, nanoseconds: 0 };
+  const fraction = parts[2]!.slice(0, 9).padEnd(9, "0");
+  const milliseconds = `${parts[1]}.${fraction.slice(0, 3)}${parts[3]}`.toUpperCase();
+  return {
+    milliseconds: Date.parse(milliseconds) || 0,
+    nanoseconds: Number(fraction.slice(3)),
+  };
+}
+
+function materializePathNodes(
+  branch: MutablePathBranch,
+  options?: SessionListOptions,
+): SessionPathNode[] {
   const nodes: SessionPathNode[] = [];
   const branchEntries = Array.from(branch.children.entries());
 
   branchEntries.forEach(([, childBranch]) => {
-    const childNodes = materializePathNodes(childBranch);
+    const childNodes = materializePathNodes(childBranch, options);
 
     nodes.push({
       branchType: "path",
@@ -634,8 +791,40 @@ function materializePathNodes(branch: MutablePathBranch): SessionPathNode[] {
     });
   });
 
+  // Sort sibling requests only. Leave folder order and the capture-order
+  // session array (used by exports and comparisons) untouched. Stable ties
+  // preserve capture order, including ties between multiple pinned requests.
+  if (
+    options &&
+    branch.leaves.length > 1 &&
+    (options.sort !== "capture" || options.pinnedIds.size > 0)
+  ) {
+    const times = new Map<string, ReturnType<typeof startTimeParts>>();
+    if (options.sort === "newest") {
+      for (const session of branch.leaves) times.set(session.id, startTimeParts(session.startedAt));
+    }
+    branch.leaves.sort((left, right) => {
+      const pin = Number(options.pinnedIds.has(right.id)) - Number(options.pinnedIds.has(left.id));
+      if (pin) return pin;
+      switch (options.sort) {
+        case "newest": {
+          const a = times.get(left.id)!;
+          const b = times.get(right.id)!;
+          return b.milliseconds - a.milliseconds || b.nanoseconds - a.nanoseconds;
+        }
+        case "duration":
+          return right.durationMs - left.durationMs;
+        case "size":
+          return right.sizeBytes - left.sizeBytes;
+        case "capture":
+          return 0;
+      }
+    });
+  }
   const rootLeaves = branch.leaves.map((session) => ({
     kind: "leaf" as const,
+    ...(options?.pinnedIds.has(session.id) ? { pinned: true } : {}),
+    ...(options?.markedIds.has(session.id) ? { marked: true } : {}),
     searchText: buildSearchText(
       session.host,
       session.path,

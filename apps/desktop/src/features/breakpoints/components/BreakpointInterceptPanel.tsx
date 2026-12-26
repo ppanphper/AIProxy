@@ -44,6 +44,7 @@ import type { PointerEvent as ReactPointerEvent } from "react";
 import { useStableKeyedRows } from "@/hooks/use-stable-keyed-rows";
 
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { reindentJsonText } from "@/lib/json-text";
 import { resolveBreakpoint } from "@/services/commands";
 import { getSyntaxColors } from "@/themes/app-theme";
@@ -507,7 +508,12 @@ function BodyEditor({
           label={label}
           mode={mode}
           readOnly={readOnly}
-          onCopy={() => navigator.clipboard?.writeText(activeText)}
+          onCopy={() =>
+            void copyText(activeText, {
+              successMessage: t("contextMenu.copiedToClipboard"),
+              failureMessage: t("contextMenu.copyFailed"),
+            })
+          }
           onExpand={() => setExpanded(true)}
           onFormatJson={handleFormatJson}
           onModeChange={handleModeChange}

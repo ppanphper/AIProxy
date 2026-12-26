@@ -19,6 +19,8 @@ type Platform = "windows" | "macos" | "linux";
 type Props = {
   step: WizardStep;
   certTrusted: boolean;
+  certTrustCheckFailed: boolean;
+  certTrustError: string | undefined;
   certGenerated: boolean;
   proxyRunning: boolean;
   proxySatisfied: boolean;
@@ -29,11 +31,13 @@ type Props = {
   generating: boolean;
   openingInstaller: boolean;
   startingProxy: boolean;
+  workspaceReady: boolean;
   enablingSystem: boolean;
   enablingSsl: boolean;
   onGenerate: () => void;
   onOpenInstaller: () => void;
   onInstalled: () => void;
+  onRetryTrustCheck: () => void;
   onStartProxy: () => void;
   onEnableSsl: () => void;
   onEnableSystemProxy: () => void;
@@ -103,6 +107,8 @@ export function SetupWizardStepContent(props: Props) {
   const {
     step,
     certTrusted,
+    certTrustCheckFailed,
+    certTrustError,
     certGenerated,
     proxyRunning,
     proxySatisfied,
@@ -113,11 +119,13 @@ export function SetupWizardStepContent(props: Props) {
     generating,
     openingInstaller,
     startingProxy,
+    workspaceReady,
     enablingSystem,
     enablingSsl,
     onGenerate,
     onOpenInstaller,
     onInstalled,
+    onRetryTrustCheck,
     onStartProxy,
     onEnableSsl,
     onEnableSystemProxy,
@@ -178,6 +186,31 @@ export function SetupWizardStepContent(props: Props) {
       );
 
     case "install":
+      // O-2: when the platform trust probe failed, do not lead with install /
+      // trust guidance — surface the reason and let the user retry the check.
+      if (certTrustCheckFailed) {
+        return (
+          <Stack spacing={2}>
+            <StepHeader
+              title={t("certificatesPage.status.trustCheckFailed")}
+              body={t("certificatesPage.trustCheckFailedDetail", {
+                error: certTrustError ?? t("common.states.unknown"),
+              })}
+            />
+            <ActionRow>
+              <BackButton label={t("setupWizard.actions.back")} onClick={onBack} />
+              <Stack direction="row" spacing={1}>
+                <Button variant="outlined" onClick={onRetryTrustCheck}>
+                  {t("common.actions.retry")}
+                </Button>
+                <Button variant="contained" onClick={onNext}>
+                  {t("setupWizard.actions.next")}
+                </Button>
+              </Stack>
+            </ActionRow>
+          </Stack>
+        );
+      }
       return (
         <Stack spacing={2}>
           <StepHeader title={t("setupWizard.install.title")} body={t("setupWizard.install.body")} />
@@ -208,15 +241,32 @@ export function SetupWizardStepContent(props: Props) {
     case "verifyTrust":
       return (
         <Stack spacing={2}>
-          <StepHeader title={t("setupWizard.verify.title")} />
+          <StepHeader
+            title={
+              certTrustCheckFailed
+                ? t("certificatesPage.status.trustCheckFailed")
+                : t("setupWizard.verify.title")
+            }
+          />
           {certTrusted ? (
             <SuccessBanner>{t("setupWizard.verify.success")}</SuccessBanner>
+          ) : certTrustCheckFailed ? (
+            <Alert severity="warning">
+              {t("certificatesPage.trustCheckFailedDetail", {
+                error: certTrustError ?? t("common.states.unknown"),
+              })}
+              <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap", mt: 1 }}>
+                <Button size="small" variant="outlined" color="inherit" onClick={onRetryTrustCheck}>
+                  {t("common.actions.retry")}
+                </Button>
+              </Stack>
+            </Alert>
           ) : (
             <Alert severity="info" icon={<CircularProgress size={18} color="inherit" />}>
               {t("setupWizard.verify.waiting")}
             </Alert>
           )}
-          {!certTrusted && verifyTrustStuck && (
+          {!certTrusted && !certTrustCheckFailed && verifyTrustStuck && (
             <Alert severity="warning">
               <AlertTitle>{t("setupWizard.verify.stuckTitle")}</AlertTitle>
               {t("setupWizard.verify.stuckBody")}
@@ -247,7 +297,7 @@ export function SetupWizardStepContent(props: Props) {
             </Alert>
           )}
           {/* Always offer a way back so the user isn't trapped waiting. */}
-          {!certTrusted && !verifyTrustStuck && (
+          {!certTrusted && (certTrustCheckFailed || !verifyTrustStuck) && (
             <ActionRow>
               <BackButton label={t("setupWizard.actions.back")} onClick={onBack} />
               <span />
@@ -276,7 +326,7 @@ export function SetupWizardStepContent(props: Props) {
               <Button
                 variant="contained"
                 onClick={onStartProxy}
-                disabled={startingProxy}
+                disabled={startingProxy || !workspaceReady}
                 startIcon={
                   startingProxy ? <CircularProgress size={16} color="inherit" /> : undefined
                 }
@@ -318,7 +368,7 @@ export function SetupWizardStepContent(props: Props) {
               <Button
                 variant="contained"
                 onClick={onEnableSsl}
-                disabled={enablingSsl}
+                disabled={enablingSsl || !workspaceReady}
                 startIcon={enablingSsl ? <CircularProgress size={16} color="inherit" /> : undefined}
               >
                 {enablingSsl
@@ -351,7 +401,12 @@ export function SetupWizardStepContent(props: Props) {
               </Button>
             ) : (
               <Stack direction="row" spacing={1}>
-                <Button variant="text" color="inherit" onClick={onManualProxy}>
+                <Button
+                  variant="text"
+                  color="inherit"
+                  disabled={!workspaceReady}
+                  onClick={onManualProxy}
+                >
                   {t("setupWizard.routing.manual")}
                 </Button>
                 <Button

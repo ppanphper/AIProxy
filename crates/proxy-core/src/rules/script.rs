@@ -22,10 +22,9 @@ fn script_headers_from_map(headers: &HeaderMap) -> Vec<ScriptHeader> {
 
 fn body_text_and_base64(
     body: &[u8],
-    content_type: Option<&HeaderValue>,
-    content_encoding: Option<&HeaderValue>,
+    headers: &HeaderMap,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    match build_body_reference(body, content_type, content_encoding, body.len(), false) {
+    match build_body_reference(body, headers, body.len(), false) {
         Some(reference) => (
             reference.inline_text(),
             reference.base64_text(),
@@ -40,11 +39,7 @@ fn build_script_request(
     stage: ScriptTraceStage,
     request: &ParsedProxyRequest,
 ) -> (ScriptSessionInfo, ScriptRequest) {
-    let (body_text, body_base64, mime_type) = body_text_and_base64(
-        &request.body,
-        request.headers.get(CONTENT_TYPE),
-        request.headers.get(CONTENT_ENCODING),
-    );
+    let (body_text, body_base64, mime_type) = body_text_and_base64(&request.body, &request.headers);
 
     (
         ScriptSessionInfo {
@@ -68,11 +63,8 @@ fn build_script_request(
 }
 
 fn build_script_response(response: &UpstreamResponse) -> ScriptResponse {
-    let (body_text, body_base64, mime_type) = body_text_and_base64(
-        &response.response_body,
-        response.response_headers.get(CONTENT_TYPE),
-        response.response_headers.get(CONTENT_ENCODING),
-    );
+    let (body_text, body_base64, mime_type) =
+        body_text_and_base64(&response.response_body, &response.response_headers);
 
     ScriptResponse {
         body_base64,
@@ -198,10 +190,10 @@ fn script_body_update(
 fn header_map_from_script_headers(headers: &[ScriptHeader]) -> HeaderMap {
     let mut header_map = HeaderMap::new();
     for header in headers {
-        if let Ok(name) = HeaderName::from_bytes(header.name.as_bytes()) {
-            if let Ok(value) = HeaderValue::from_str(&header.value) {
-                header_map.append(name, value);
-            }
+        if let Ok(name) = HeaderName::from_bytes(header.name.as_bytes())
+            && let Ok(value) = HeaderValue::from_str(&header.value)
+        {
+            header_map.append(name, value);
         }
     }
     header_map
@@ -310,6 +302,7 @@ fn upstream_response_from_override(
         },
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code: StatusCode::from_u16(override_response.status).map_err(|error| {
             format!(
                 "invalid mock response status '{}': {error}",
@@ -562,6 +555,7 @@ mod tests {
             response_headers: HeaderMap::new(),
             response_read_ms: 0,
             spooled_response_path: None,
+            trailers: None,
             status_code: StatusCode::OK,
             tls_ms: None,
             waiting_ms: 0,
@@ -629,6 +623,8 @@ mod tests {
     fn script_request_edit_strips_content_encoding_headers() {
         let mut request = ParsedProxyRequest {
             body: b"\x1f\x8bcompressed".to_vec(),
+            body_size_bytes: b"\x1f\x8bcompressed".len(),
+            body_truncated: false,
             client_address: None,
             headers: HeaderMap::new(),
             host: "example.com".to_string(),
@@ -809,6 +805,7 @@ mod tests {
             response_headers: HeaderMap::new(),
             response_read_ms: 0,
             spooled_response_path: None,
+            trailers: None,
             status_code: StatusCode::OK,
             tls_ms: None,
             waiting_ms: 0,
@@ -854,6 +851,8 @@ mod tests {
 
         let mut request = ParsedProxyRequest {
             body: wire.clone(),
+            body_size_bytes: wire.len(),
+            body_truncated: false,
             client_address: None,
             headers: HeaderMap::new(),
             host: "example.com".to_string(),
@@ -922,6 +921,7 @@ mod tests {
             response_headers: HeaderMap::new(),
             response_read_ms: 0,
             spooled_response_path: None,
+            trailers: None,
             status_code: StatusCode::OK,
             tls_ms: None,
             waiting_ms: 0,

@@ -238,11 +238,7 @@ export type ScriptLogLevel = "debug" | "info" | "warn" | "error";
 export type ScriptRunEntryKind = "log" | "extraction" | "error";
 
 export type ScriptRunOutcome =
-  | "success"
-  | "skipped"
-  | "runtimeError"
-  | "timedOut"
-  | "invalidResult";
+  "success" | "skipped" | "runtimeError" | "timedOut" | "invalidResult";
 
 export type ScriptRunEntry = {
   kind: ScriptRunEntryKind;

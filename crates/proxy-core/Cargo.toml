@@ -8,12 +8,13 @@ version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+aiproxy-protobuf = { path = "../protobuf" }
 aiproxy-rule-engine = { path = "../rule-engine" }
 aiproxy-sys-util = { path = "../sys-util" }
 aiproxy-tls-manager = { path = "../tls-manager" }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
-brotli = "8"
+brotli = "9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = "1"
 # M3: Stream trait + TryStreamExt::map_ok to adapt tokio_util's ReaderStream
@@ -30,7 +31,7 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server", "tokio"] }
 rand = "0.10"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -48,7 +49,16 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sy
 tokio-util = { version = "0.7", features = ["io"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tower-service = "0.3"
+tonic = { version = "0.14.11", default-features = false, features = [
+    "channel",
+    "codegen",
+    "gzip",
+    "tls-native-roots",
+    "tls-ring",
+    "tls-webpki-roots",
+] }
 url = "2"
+webpki-root-certs = "1"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
@@ -56,6 +66,8 @@ libc = "0.2"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
+prost = "0.14"
+prost-types = "0.14"
 proptest = "1"
 tempfile = "3"
 
