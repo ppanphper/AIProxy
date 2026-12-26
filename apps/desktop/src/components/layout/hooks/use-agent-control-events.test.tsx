@@ -66,7 +66,16 @@ describe("useAgentControlEvents", () => {
       });
     });
 
-    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(4));
+    // Base refreshes (proxy status, workspaces, certificate, sessions) plus
+    // the six workspace-scoped rule/throttling base keys invalidated on
+    // startCapture. Runtime stats are process-global and not workspace-scoped.
+    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(10));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["rewrite-rules"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["map-rules"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["dns-mappings"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["script-rules"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["throttle-profiles"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["throttle-rules"] });
     expect(useNotificationStore.getState().queue[0]).toMatchObject({
       message: "appShell.agentControlActionSuccess:appShell.agentControlStartCapture:",
       severity: "success",
@@ -204,9 +213,64 @@ describe("useAgentControlEvents", () => {
 
     renderHook(() => useAgentControlEvents(), { wrapper });
 
-    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(10));
     expect(useNotificationStore.getState().queue[0]?.message).toContain(
       "appShell.agentControlStartCapture",
     );
+  });
+
+  it("skips malformed replayed and live events with a warning and keeps handling valid ones", async () => {
+    const queryClient = new QueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries").mockResolvedValue();
+    const malformedReplay = {
+      eventId: "bad-replay",
+      timestamp: "2026-10-26T00:00:00Z",
+      method: "startCapture",
+      ok: "yes",
+      durationMs: 12,
+    } as unknown as AgentControlActionEvent;
+    eventMocks.recentEvents = [malformedReplay];
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    renderHook(() => useAgentControlEvents(), { wrapper });
+    await waitFor(() => expect(eventMocks.handler).toBeTypeOf("function"));
+
+    act(() => {
+      eventMocks.handler?.({
+        eventId: "bad-live",
+        timestamp: "",
+        method: "startCapture",
+        ok: true,
+        durationMs: 12,
+      } as unknown as AgentControlActionEvent);
+    });
+
+    await waitFor(() =>
+      expect(
+        window.__AIPROXY_DEV_LOGS__?.filter(
+          (entry) =>
+            entry.component === "events" && entry.event === "agent_control_action_parse_failed",
+        ),
+      ).toHaveLength(2),
+    );
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(useNotificationStore.getState().queue).toHaveLength(0);
+
+    act(() => {
+      eventMocks.handler?.({
+        eventId: "good-live",
+        timestamp: "2026-10-26T00:00:01Z",
+        actionSummary: "Start capture",
+        durationMs: 12,
+        errorCode: null,
+        method: "startCapture",
+        ok: true,
+      });
+    });
+
+    await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(10));
+    expect(useNotificationStore.getState().queue).toHaveLength(1);
   });
 });

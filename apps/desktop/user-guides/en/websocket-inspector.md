@@ -20,7 +20,7 @@ The WebSocket message inspector lets you view, search, and replay every frame in
 
 ## Message list
 
-When you open a session's Messages tab, AIProxy loads the **first 500 stored frames** from the database, then keeps appending frames that arrive live (up to 10,000 kept in memory). Very long sessions may therefore show only their earliest frames.
+When you open the Messages tab, AIProxy subscribes to live frames and loads the **first 500 stored frames** from the database. Choose **Retry** if either step fails. The list holds up to **10,000 frames** with an estimated payload limit of **64 MiB**, even while history is loading or the window is hidden. A notice appears when frames are omitted.
 
 The left list shows the loaded frames. Each row has:
 
@@ -60,6 +60,8 @@ Filter by opcode using the second tab set:
 
 Type a keyword in the search box to filter the currently loaded messages in real time. Search matches both message content (`payloadText`) and opcode. Note it only covers the loaded window described above — not the full database history of a long session.
 
+Direction, type, and search filters combine. If the active filters hide the currently selected message, the detail pane clears its selection and shows a filtered-empty state with a **Clear filters** action; a hidden message never stays in the detail pane. Use `Tab` to enter the message list, `↑`/`↓` and `Home`/`End` to move the active option (including while virtualized), and `Enter`/`Space` to select it. Replay and copy controls remain keyboard accessible.
+
 ### Oversized messages
 
 A single WebSocket message is reassembled from its frames up to **20 MiB**; larger messages keep only the first 20 MiB. Those rows show a **Truncated** chip in the list, and the detail panel explains that only a prefix of the original payload was captured.
@@ -73,7 +75,11 @@ With a message selected, the right detail panel shows:
   - **Text**: raw text
   - **JSON**: auto-detect and pretty-print JSON (only for JSON content); large integers such as 64-bit IDs are not rounded
   - **Hex**: hex dump view
-- **Copy button**: copy the current format's content to the clipboard
+- **Copy button**: copy the current format's content to the clipboard; a **Copied** message appears only after the clipboard write succeeds, while a missing or denied clipboard shows **Copy failed**
+
+### Large frames in Hex view
+
+For large frames the Hex view is display-budgeted: it formats and renders only the first **512 KiB** (32,768 lines) inside a virtual window and shows a notice with the displayed/total line counts. The **Copy** button still copies the complete hex payload of the frame on demand: the dump is generated in chunks with event-loop yields between them, the button stays disabled while it runs, and the UI never freezes for long; JSON and Text views are not truncated by the Hex display budget.
 
 ## Connection status
 
@@ -82,7 +88,7 @@ The top-right of the message panel shows the current connection status:
 - 🟢 **Active**: the WebSocket is still running; you can send messages
 - ⚪ **Closed**: the connection is closed; Compose and Replay are unavailable
 
-Status updates in real time — no page refresh needed.
+- **Unknown** means AIProxy is checking the connection or could not subscribe to status updates. You can still read loaded messages. Sending and replay are disabled. If the status stays unknown, reopen the Messages tab.
 
 ## Replay
 
@@ -160,7 +166,7 @@ Yes. In the compose panel opened by Replay, you can switch the direction to "Sen
 
 ### Q: Does the search box only search the currently shown messages?
 
-The search box filters client-side among the loaded window: the first 500 stored frames plus everything that arrived live while the pane is open. It doesn't query the session's full database history beyond that window.
+Search covers the stored and live frames still in the panel. Omitted frames do not appear in search results.
 
 ### Q: Why did my long-lived connection get disconnected?
 

@@ -1,12 +1,22 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { SessionSummary } from "@aiproxy/shared-types";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { useRef } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useRef, type MouseEvent as ReactMouseEvent } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppProviders } from "@/app/providers/AppProviders";
+import type { EncryptedTunnelGroup } from "@/features/sessions/encrypted-tunnels.helpers";
 import { SessionsPage } from "@/pages/sessions";
+import {
+  advanceSessionsListGeneration,
+  getSessionsListGeneration,
+  markSessionsSnapshotGeneration,
+} from "@/features/sessions/session-cache.helpers";
 import { useSessionContainerStore } from "@/features/sessions/session-container.store";
+import {
+  clearImportedSessions,
+  upsertImportedSessions,
+} from "@/features/sessions/imported-sessions.store";
 
 const mockSetHeaderActions = vi.fn();
 const mockLocation: { key: string; pathname: string; state: unknown } = {
@@ -16,6 +26,9 @@ const mockLocation: { key: string; pathname: string; state: unknown } = {
 };
 const testState = vi.hoisted(() => ({
   runtimeSessions: [] as SessionSummary[],
+  deleteSessions: vi.fn<(ids: string[]) => Promise<void>>().mockResolvedValue(undefined),
+  deleteSessionsExcept: vi.fn<(keep: string) => Promise<void>>().mockResolvedValue(undefined),
+  showSnackbar: vi.fn(),
   // P2-7: overridable query state so tests can reproduce a failed first load or
   // a cache that was warmed by events instead of a backend fetch.
   sessionsQuery: {
@@ -101,6 +114,7 @@ vi.mock("@/features/sessions/use-session-context-actions", () => ({
     handleCopyUrl: vi.fn(),
     handleFocusDomain: vi.fn(),
     handleFocusHost: vi.fn(),
+    handleFolderContextMenuClose: vi.fn(),
     handleHostContextMenu: vi.fn(),
     handleHostContextMenuClose: vi.fn(),
     handleIgnoreDomain: vi.fn(),
@@ -117,10 +131,12 @@ vi.mock("@/features/sessions/use-session-context-actions", () => ({
     handleUnfocusHost: vi.fn(),
     saveToCollectionSession: null,
     snackbarMessage: null,
+    showSnackbar: testState.showSnackbar,
   }),
 }));
 
 vi.mock("@/features/sessions/use-session-detail", () => ({
+  SESSION_DETAIL_QUERY_KEY: "session-detail",
   useSessionDetail: () => ({ data: undefined, error: null, isLoading: false }),
 }));
 
@@ -140,6 +156,8 @@ vi.mock("@/services/events", () => ({
 }));
 
 vi.mock("@/services/commands", () => ({
+  deleteSessions: testState.deleteSessions,
+  deleteSessionsExcept: testState.deleteSessionsExcept,
   isCapturedSessionNotFoundError: () => false,
   listEncryptedTunnels: () => Promise.resolve([]),
   setFocusedHosts: () => Promise.resolve(),
@@ -156,6 +174,7 @@ vi.mock("@/features/sessions/components/SessionsWorkspacePanel", () => ({
     groups,
     inspectorSplitRatio,
     onInspectorResizeStart,
+    onContextMenuEncryptedTunnel,
     onSelectSession,
     onToggleHost,
     searchValue,
@@ -165,6 +184,7 @@ vi.mock("@/features/sessions/components/SessionsWorkspacePanel", () => ({
     groups: unknown[];
     inspectorSplitRatio: number;
     onInspectorResizeStart: (event: ReactPointerEvent<HTMLDivElement>) => void;
+    onContextMenuEncryptedTunnel: (group: EncryptedTunnelGroup, event: ReactMouseEvent) => void;
     onSelectSession: (sessionId: string) => void;
     onToggleHost: (host: string) => void;
     searchValue: string;
@@ -230,6 +250,35 @@ vi.mock("@/features/sessions/components/SessionsWorkspacePanel", () => ({
         >
           select session
         </button>
+        <button
+          data-testid="open-encrypted-menu"
+          onClick={(event) =>
+            onContextMenuEncryptedTunnel(
+              {
+                active: 1,
+                averageConnectMs: undefined,
+                combinedBytes: 0,
+                completed: 0,
+                failed: 0,
+                host: "encrypted.example.com",
+                interrupted: 0,
+                key: "encrypted:encrypted.example.com:443",
+                lastActivityAt: "2026-04-11T10:00:00.000Z",
+                port: 443,
+                receivedBytes: 0,
+                sentBytes: 0,
+                startedAt: "2026-04-11T10:00:00.000Z",
+                timespanMs: 0,
+                total: 1,
+                tunnels: [],
+              } satisfies EncryptedTunnelGroup,
+              event,
+            )
+          }
+          type="button"
+        >
+          open encrypted menu
+        </button>
       </div>
     );
   },
@@ -240,7 +289,19 @@ vi.mock("@/features/sessions/components/SessionExportDialog", () => ({
 }));
 
 vi.mock("@/features/sessions/components/SessionContextMenu", () => ({
-  SessionContextMenu: () => null,
+  SessionContextMenu: ({
+    onClearOthers,
+  }: {
+    onClearOthers: (session: SessionSummary) => Promise<void>;
+  }) => (
+    <button
+      type="button"
+      data-testid="clear-others"
+      onClick={() => void onClearOthers(testState.runtimeSessions[0]!)}
+    >
+      Clear Others
+    </button>
+  ),
 }));
 
 vi.mock("@/features/sessions/components/DomainContextMenu", () => ({
@@ -272,6 +333,11 @@ function createSessionSummary(overrides: Partial<SessionSummary>): SessionSummar
 describe("SessionsPage inspector split ratio", () => {
   beforeEach(() => {
     mockSetHeaderActions.mockReset();
+    testState.deleteSessions.mockClear();
+    testState.deleteSessionsExcept.mockClear();
+    testState.showSnackbar.mockClear();
+    // @ts-expect-error -- jsdom has no clipboard; start each test without a stub.
+    delete navigator.clipboard;
     mockLocation.key = "default";
     mockLocation.pathname = "/";
     mockLocation.state = null;
@@ -303,6 +369,62 @@ describe("SessionsPage inspector split ratio", () => {
       configurable: true,
       value: vi.fn(),
     });
+  });
+
+  afterEach(() => {
+    clearImportedSessions();
+    // @ts-expect-error -- jsdom has no clipboard; undo the test stub.
+    delete navigator.clipboard;
+  });
+
+  it("refuses a stale Repeat placeholder after the real request replaces it", async () => {
+    const pending = createSessionSummary({ id: "pending-repeat-1", statusCode: 0 });
+    testState.runtimeSessions = [pending, createSessionSummary({ id: "source" })];
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(useSessionContainerStore.getState().hydrated).toBe(true));
+    act(() => {
+      const store = useSessionContainerStore.getState();
+      store.removeSummary(pending.id);
+      store.upsertSummary(createSessionSummary({ id: "real" }));
+    });
+
+    fireEvent.click(screen.getByTestId("clear-others"));
+
+    expect(testState.deleteSessionsExcept).not.toHaveBeenCalled();
+    expect(testState.deleteSessions).not.toHaveBeenCalled();
+  });
+
+  it("keeps a renderer-only HAR session by deleting explicit other ids", async () => {
+    const summary = createSessionSummary({ id: "imported-har-1" });
+    testState.runtimeSessions = [
+      summary,
+      createSessionSummary({ id: "captured" }),
+      createSessionSummary({ id: "pending-repeat-1" }),
+    ];
+    upsertImportedSessions([
+      {
+        id: summary.id,
+        summary,
+        cookies: [],
+        queryParams: [],
+        requestHeaders: [],
+        responseHeaders: [],
+      },
+    ]);
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(useSessionContainerStore.getState().hydrated).toBe(true));
+
+    fireEvent.click(screen.getByTestId("clear-others"));
+    await waitFor(() => expect(testState.deleteSessions).toHaveBeenCalledWith(["captured"]));
+    expect(testState.deleteSessionsExcept).not.toHaveBeenCalled();
   });
 
   it("loads the stored inspector split ratio on first render", () => {
@@ -453,5 +575,221 @@ describe("SessionsPage inspector split ratio", () => {
       expect(testState.sessionsQuery.refetch).toHaveBeenCalledTimes(1);
       expect(useSessionContainerStore.getState().hydrated).toBe(false);
     });
+  });
+
+  // A list snapshot accepted before a clear/delete/import must never seed the
+  // store back from a stale render closure; the page asks for one fresh list.
+  it("does not seed a list snapshot whose generation was superseded", async () => {
+    const staleSessions = [createSessionSummary({ id: "stale-session" })];
+    markSessionsSnapshotGeneration(staleSessions, getSessionsListGeneration());
+    advanceSessionsListGeneration();
+    testState.runtimeSessions = staleSessions;
+    testState.sessionsQuery = {
+      ...testState.sessionsQuery,
+      isFetchedAfterMount: true,
+      refetch: vi.fn(),
+    };
+
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+
+    await waitFor(() => {
+      expect(testState.sessionsQuery.refetch).toHaveBeenCalledTimes(1);
+    });
+    expect(useSessionContainerStore.getState().hydrated).toBe(false);
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual([]);
+    expect(screen.getByTestId("group-count")).toHaveTextContent("0");
+  });
+
+  it("does not seed an unmarked snapshot rendered before a generation change", async () => {
+    const oldSessions = [createSessionSummary({ id: "old-before-clear" })];
+    testState.runtimeSessions = oldSessions;
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("group-count")).toHaveTextContent("1");
+      expect(useSessionContainerStore.getState().hydrated).toBe(true);
+    });
+
+    testState.sessionsQuery = {
+      ...testState.sessionsQuery,
+      isFetchedAfterMount: true,
+      refetch: vi.fn(),
+    };
+    await act(async () => {
+      advanceSessionsListGeneration();
+      useSessionContainerStore.getState().clearSessions();
+    });
+
+    await waitFor(() => {
+      expect(testState.sessionsQuery.refetch).toHaveBeenCalledTimes(1);
+    });
+    expect(useSessionContainerStore.getState().hydrated).toBe(false);
+    expect(useSessionContainerStore.getState().activeSessionIds).toEqual([]);
+    expect(screen.getByTestId("group-count")).toHaveTextContent("0");
+  });
+
+  it("retries a stale snapshot after further generation advances and seeds a current one", async () => {
+    const staleSessions = [createSessionSummary({ id: "stale-session" })];
+    markSessionsSnapshotGeneration(staleSessions, getSessionsListGeneration());
+    advanceSessionsListGeneration();
+    testState.runtimeSessions = staleSessions;
+    const refetch = vi.fn();
+    testState.sessionsQuery = {
+      ...testState.sessionsQuery,
+      isFetchedAfterMount: true,
+      refetch,
+    };
+
+    const view = render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+
+    await waitFor(() => expect(refetch).toHaveBeenCalledTimes(1));
+    expect(useSessionContainerStore.getState().hydrated).toBe(false);
+
+    // Another clear/delete/import advances the generation while the first
+    // stale retry is pending; the retry latch must follow the new generation.
+    act(() => {
+      advanceSessionsListGeneration();
+    });
+    await waitFor(() => expect(refetch).toHaveBeenCalledTimes(2));
+
+    act(() => {
+      advanceSessionsListGeneration();
+    });
+    await waitFor(() => expect(refetch).toHaveBeenCalledTimes(3));
+
+    // A current snapshot for the latest generation arrives and seeds normally.
+    const freshSessions = [createSessionSummary({ id: "fresh-session" })];
+    markSessionsSnapshotGeneration(freshSessions);
+    testState.runtimeSessions = freshSessions;
+    view.rerender(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+
+    await waitFor(() => {
+      expect(useSessionContainerStore.getState().hydrated).toBe(true);
+      expect(useSessionContainerStore.getState().activeSessionIds).toEqual(["fresh-session"]);
+    });
+    expect(screen.getByTestId("group-count")).toHaveTextContent("1");
+    expect(refetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("allows the stale retry again after a failed refresh recovers", async () => {
+    const staleSessions = [createSessionSummary({ id: "stale-before-failure" })];
+    markSessionsSnapshotGeneration(staleSessions, getSessionsListGeneration());
+    advanceSessionsListGeneration();
+    testState.runtimeSessions = staleSessions;
+    const refetch = vi.fn();
+    testState.sessionsQuery = {
+      ...testState.sessionsQuery,
+      isFetchedAfterMount: true,
+      refetch,
+    };
+
+    const view = render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(refetch).toHaveBeenCalledTimes(1));
+
+    // The stale retry fails and surfaces sessionsError; the retry latch resets.
+    testState.sessionsQuery = {
+      ...testState.sessionsQuery,
+      error: new Error("list_sessions failed"),
+    };
+    view.rerender(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+    await waitFor(() => {
+      expect(useSessionContainerStore.getState().hydrated).toBe(false);
+    });
+
+    // Once the error clears, the same stale snapshot is retried again rather
+    // than being locked out for the rest of the generation.
+    testState.sessionsQuery = {
+      ...testState.sessionsQuery,
+      error: null,
+    };
+    view.rerender(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+    await waitFor(() => expect(refetch).toHaveBeenCalledTimes(2));
+  });
+
+  it("copies an encrypted tunnel host and reports success only after the write resolves", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+
+    fireEvent.click(screen.getByTestId("open-encrypted-menu"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy Host" }));
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("encrypted.example.com");
+    });
+    expect(testState.showSnackbar).toHaveBeenCalledWith("Copied to clipboard");
+    expect(testState.showSnackbar).not.toHaveBeenCalledWith("Copy failed");
+  });
+
+  it("reports a copy failure instead of success when the Clipboard API is missing", async () => {
+    // @ts-expect-error -- jsdom has no clipboard; exercise the unavailable path.
+    delete navigator.clipboard;
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+
+    fireEvent.click(screen.getByTestId("open-encrypted-menu"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy Host" }));
+
+    await waitFor(() => {
+      expect(testState.showSnackbar).toHaveBeenCalledWith("Copy failed");
+    });
+    expect(testState.showSnackbar).not.toHaveBeenCalledWith("Copied to clipboard");
+  });
+
+  it("reports a copy failure when the clipboard write rejects", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn().mockRejectedValue(new Error("document not focused")) },
+    });
+    render(
+      <AppProviders>
+        <SessionsPage />
+      </AppProviders>,
+    );
+
+    fireEvent.click(screen.getByTestId("open-encrypted-menu"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy Host" }));
+
+    await waitFor(() => {
+      expect(testState.showSnackbar).toHaveBeenCalledWith("Copy failed");
+    });
+    expect(testState.showSnackbar).not.toHaveBeenCalledWith("Copied to clipboard");
   });
 });

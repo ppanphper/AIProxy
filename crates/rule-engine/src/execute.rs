@@ -501,7 +501,12 @@ fn run_script_in_thread(
                      before resolution"
                 )
             } else {
-                format!("await {hook_name} result: {error}")
+                // rquickjs 0.15 rethrows a failed job or rejection as a bare
+                // `Error::Exception`; fetch the pending exception for its message.
+                format!(
+                    "await {hook_name} result: {}",
+                    describe_js_error(&ctx, error)
+                )
             }
         })?;
 

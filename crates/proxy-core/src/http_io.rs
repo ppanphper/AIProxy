@@ -66,6 +66,33 @@ impl<S> OwnedPrefixedStream<S> {
 
 // ---------------------------------------------------------------------------
 
+/// Parse every `Content-Encoding` header value into one ordered encoding chain
+/// (joined with commas, identity removed). Both the streaming gate and the
+/// buffered rewrite/decode path must use this so split header lines and a
+/// single comma-separated line are treated identically.
+pub(crate) fn content_encoding_chain(headers: &HeaderMap) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for value in headers.get_all(CONTENT_ENCODING).iter() {
+        let Ok(text) = value.to_str() else { continue };
+        for token in text.split(',') {
+            let token = token.trim().to_ascii_lowercase();
+            if token.is_empty() || token == "identity" {
+                continue;
+            }
+            tokens.push(token);
+        }
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(","))
+    }
+}
+
+pub(crate) fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
+    content_encoding_chain(headers).is_some()
+}
+
 pub(crate) fn resolve_target_url(
     raw_target: &str,
     headers: &[httparse::Header<'_>],
@@ -335,7 +362,7 @@ pub(crate) fn build_session_detail(
 ) -> ProxySessionDetail {
     let id = request.request_id.clone();
     let response_header_entries = build_header_entries_from_map(response_headers);
-    let summary = build_session_summary(SessionSummaryInput {
+    let mut summary = build_session_summary(SessionSummaryInput {
         id: id.clone(),
         method: request.method.to_string(),
         host: request.host.clone(),
@@ -351,6 +378,9 @@ pub(crate) fn build_session_detail(
         started_at,
         started_at_instant,
     });
+    if let Some(protocol) = crate::grpc_live::application_protocol(&request.headers) {
+        summary.application_protocol = protocol.to_string();
+    }
 
     ProxySessionDetail {
         client_address: request.client_address.clone(),
@@ -374,24 +404,24 @@ pub(crate) fn build_session_detail(
         } else {
             build_body_reference(
                 &request.body,
-                request.headers.get(CONTENT_TYPE),
-                request.headers.get(CONTENT_ENCODING),
-                request.body.len(),
-                false,
+                &request.headers,
+                request.body_size_bytes,
+                request.body_truncated,
             )
         },
+        request_body_state: None,
         request_headers: request.request_headers.clone(),
         response_body: if skip_bodies {
             None
         } else {
             build_body_reference(
                 response_body,
-                response_headers.get(CONTENT_TYPE),
-                response_headers.get(CONTENT_ENCODING),
+                response_headers,
                 response_body_size_bytes,
                 response_body_truncated,
             )
         },
+        response_body_state: None,
         response_headers: response_header_entries,
         map_traces: Vec::new(),
         rewrite_traces: Vec::new(),
@@ -417,7 +447,10 @@ pub(crate) fn build_pending_session_detail(
     started_at: DateTime<Utc>,
 ) -> ProxySessionDetail {
     let started_at_text = started_at.to_rfc3339();
-    let protocol_metadata = infer_protocol_metadata(&request.protocol, request.url.as_str());
+    let mut protocol_metadata = infer_protocol_metadata(&request.protocol, request.url.as_str());
+    if let Some(protocol) = crate::grpc_live::application_protocol(&request.headers) {
+        protocol_metadata.application_protocol = protocol.to_string();
+    }
 
     ProxySessionDetail {
         client_address: request.client_address.clone(),
@@ -428,13 +461,14 @@ pub(crate) fn build_pending_session_detail(
         raw_response_head: None,
         request_body: build_body_reference(
             &request.body,
-            request.headers.get(CONTENT_TYPE),
-            request.headers.get(CONTENT_ENCODING),
-            request.body.len(),
-            false,
+            &request.headers,
+            request.body_size_bytes,
+            request.body_truncated,
         ),
+        request_body_state: None,
         request_headers: request.request_headers.clone(),
         response_body: None,
+        response_body_state: None,
         response_headers: Vec::new(),
         map_traces: Vec::new(),
         rewrite_traces: Vec::new(),
@@ -535,29 +569,79 @@ pub(crate) fn build_cookie_entries(
         .collect()
 }
 
+/// Decide whether the existing decode attempt proved that the complete outer
+/// `Content-Encoding` chain was removed.
+///
+/// The legacy decoder receives only the first `Content-Encoding` header line
+/// (its value may itself be a comma-separated chain, which it splits). That
+/// behavior is intentionally preserved so captured body bytes do not change.
+/// The provenance is therefore only `decoded` when there is exactly one header
+/// line without a comma, its token is non-identity, and the decode attempt
+/// succeeded:
+/// - no header, an empty value or a single `identity` token -> `identity`;
+/// - one comma-free non-identity token, decode succeeded -> `decoded`;
+/// - one comma-free non-identity token, decode failed and raw bytes kept ->
+///   `undecoded`;
+/// - multiple header lines, any comma-merged chain, or an unreadable header
+///   value -> `unknown` (the single-layer attempt cannot prove the whole chain
+///   was removed, even when the bytes happen to stay unchanged).
+fn body_layer_source_for(headers: &HeaderMap, decode_succeeded: bool) -> BodyLayerSource {
+    let mut values = headers.get_all(CONTENT_ENCODING).iter();
+    let Some(first) = values.next() else {
+        return BodyLayerSource::Identity;
+    };
+    if values.next().is_some() {
+        return BodyLayerSource::Unknown;
+    }
+    let Ok(text) = first.to_str() else {
+        return BodyLayerSource::Unknown;
+    };
+    if text.contains(',') {
+        return BodyLayerSource::Unknown;
+    }
+    let token = text.trim().to_ascii_lowercase();
+    if token.is_empty() || token == "identity" {
+        return BodyLayerSource::Identity;
+    }
+    if decode_succeeded {
+        BodyLayerSource::Decoded
+    } else {
+        BodyLayerSource::Undecoded
+    }
+}
+
 pub(crate) fn build_body_reference(
     body: &[u8],
-    content_type_header: Option<&HeaderValue>,
-    content_encoding_header: Option<&HeaderValue>,
+    headers: &HeaderMap,
     size_bytes: usize,
     truncated: bool,
 ) -> Option<ProxyBodyReference> {
-    if body.is_empty() {
+    // An empty captured payload is normally "no body". The one exception is a
+    // truncated capture with a known full size: an upstream may answer an
+    // oversized upload before any request-body byte is polled (P1-2), and the
+    // session must still expose `requestBody` with the declared `sizeBytes`
+    // and `truncated: true` instead of looking like a bodyless request.
+    if body.is_empty() && !(truncated && size_bytes > 0) {
         return None;
     }
 
-    let mime_type = content_type_header
+    let mime_type = headers
+        .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
         .filter(|value| !value.is_empty());
-    let content_encoding = content_encoding_header
+    // Preserve the historical single-header decode input exactly: only the
+    // first `Content-Encoding` line is passed to `decode_body_bytes`.
+    let content_encoding = headers
+        .get(CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
 
     // Decode the full body before generating text so compressed streams are never broken.
-    let decoded_body =
-        decode_body_bytes(body, content_encoding.as_deref()).unwrap_or_else(|| body.to_vec());
+    let decoded = decode_body_bytes(body, content_encoding.as_deref());
+    let body_layer_source = body_layer_source_for(headers, decoded.is_some());
+    let decoded_body = decoded.unwrap_or_else(|| body.to_vec());
 
     let render_as_text = should_render_body_as_text(&decoded_body);
 
@@ -567,6 +651,7 @@ pub(crate) fn build_body_reference(
         size_bytes,
         truncated,
         render_as_text,
+        Some(body_layer_source),
     ))
 }
 
@@ -594,6 +679,7 @@ pub(crate) fn build_body_reference_from_decoded(
         size_bytes,
         truncated,
         render_as_text,
+        None,
     ))
 }
 
@@ -685,6 +771,38 @@ pub(crate) fn build_session_summary(input: SessionSummaryInput) -> ProxySessionS
     }
 }
 
+/// Bounded write for pre-tunnel responses: the CONNECT 200 answer and the
+/// plaintext error responses below. These run before the relay loop takes
+/// over, so an unbounded write would pin this connection's permit forever on
+/// a peer that advertises a zero window (P0-2 residual entry). The payloads
+/// are a few hundred bytes, so a total cap is sufficient.
+pub(crate) async fn write_pre_tunnel_bytes<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let deadline =
+        tokio::time::Instant::now() + crate::timeout_for(crate::TimeoutKind::PreTunnelWrite);
+    match tokio::time::timeout_at(deadline, stream.write_all(bytes)).await {
+        Ok(result) => result.map_err(map_io_error)?,
+        Err(_) => {
+            return Err(format!(
+                "pre-tunnel response write timed out after {}ms",
+                crate::timeout_for(crate::TimeoutKind::PreTunnelWrite).as_millis()
+            ))
+        }
+    }
+    match tokio::time::timeout_at(deadline, stream.flush()).await {
+        Ok(result) => result.map_err(map_io_error)?,
+        Err(_) => {
+            return Err(format!(
+                "pre-tunnel response flush timed out after {}ms",
+                crate::timeout_for(crate::TimeoutKind::PreTunnelWrite).as_millis()
+            ))
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn write_plain_text_response<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     status_code: StatusCode,
@@ -698,13 +816,177 @@ pub(crate) async fn write_plain_text_response<S: AsyncReadExt + AsyncWriteExt + 
         message
     );
 
-    stream
-        .write_all(response.as_bytes())
-        .await
-        .map_err(map_io_error)?;
-    stream.flush().await.map_err(map_io_error)?;
+    write_pre_tunnel_bytes(stream, response.as_bytes()).await
+}
 
-    Ok(())
+// ---------------------------------------------------------------------------
+// HTTP response trailers
+// ---------------------------------------------------------------------------
+
+/// Whether a field name is illegal in an HTTP trailer (RFC 9110 §6.5.1 plus
+/// HTTP/2 pseudo-headers). The same filter applies to HTTP/1.1 and HTTP/2 —
+/// a pseudo-header or connection-specific field in an h2 trailers frame can
+/// make the stream fail at the client.
+pub(crate) fn is_forbidden_trailer_field(name: &str) -> bool {
+    if name.starts_with(':') {
+        return true;
+    }
+    const FORBIDDEN: &[&str] = &[
+        // Framing and connection-specific fields.
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+        "trailer",
+        "content-length",
+        // Routing.
+        "host",
+        // Request modifiers / conditionals / auth.
+        "cache-control",
+        "max-forwards",
+        "expect",
+        "range",
+        "if-match",
+        "if-none-match",
+        "if-modified-since",
+        "if-unmodified-since",
+        "if-range",
+        "authorization",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "www-authenticate",
+        // Payload processing / response control.
+        "content-encoding",
+        "content-type",
+        "content-range",
+        "location",
+        "retry-after",
+    ];
+    FORBIDDEN
+        .iter()
+        .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
+}
+
+/// Trailer fields that describe the integrity/signature of the original body
+/// and become invalid once a rule changes that body.
+pub(crate) fn is_integrity_trailer_field(name: &str) -> bool {
+    const INTEGRITY: &[&str] = &[
+        "content-md5",
+        "digest",
+        "content-digest",
+        "repr-digest",
+        "etag",
+        "signature",
+        "signature-input",
+    ];
+    INTEGRITY
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+/// Sanitize a trailer header map for forwarding and session capture.
+///
+/// Returns the legal trailers plus the names that were dropped. `strip_integrity`
+/// removes body-integrity/signature fields after a rule changes the body.
+pub(crate) fn sanitize_trailer_headers(
+    trailers: &HeaderMap,
+    strip_integrity: bool,
+) -> (HeaderMap, Vec<ProxyHeaderEntry>, Vec<String>) {
+    let mut sanitized = HeaderMap::new();
+    let mut removed = Vec::new();
+    for (name, value) in trailers {
+        let name_str = name.as_str();
+        if is_forbidden_trailer_field(name_str)
+            || (strip_integrity && is_integrity_trailer_field(name_str))
+        {
+            removed.push(name_str.to_string());
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(name_str.as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            sanitized.append(header_name, header_value);
+        } else {
+            removed.push(name_str.to_string());
+        }
+    }
+    let entries = build_header_entries_from_map(&sanitized);
+    (sanitized, entries, removed)
+}
+
+/// Sanitize trailer entries for forwarding/session capture. Returns the legal
+/// entries and the removed names.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sanitize_trailer_entries(
+    trailers: &[ProxyHeaderEntry],
+    strip_integrity: bool,
+) -> (Vec<ProxyHeaderEntry>, Vec<String>) {
+    let mut sanitized = Vec::new();
+    let mut removed = Vec::new();
+    for entry in trailers {
+        if is_forbidden_trailer_field(&entry.name)
+            || (strip_integrity && is_integrity_trailer_field(&entry.name))
+            || is_pseudo_header_name(&entry.name)
+            || HeaderName::from_bytes(entry.name.as_bytes()).is_err()
+            || HeaderValue::from_bytes(entry.value.as_bytes()).is_err()
+        {
+            removed.push(entry.name.clone());
+            continue;
+        }
+        sanitized.push(entry.clone());
+    }
+    (sanitized, removed)
+}
+
+/// Trailer field names declared by an upstream `Trailer` response header,
+/// parsed case-insensitively, deduplicated, and filtered to legal trailer
+/// fields. Used to build the HTTP/1.1 `Trailer` declaration when the response
+/// head must be sent before the trailers arrive.
+pub(crate) fn declared_trailer_names(headers: &HeaderMap) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for value in headers.get_all("trailer").iter() {
+        let Ok(text) = value.to_str() else { continue };
+        for token in text.split(',') {
+            let name = token.trim();
+            if name.is_empty()
+                || is_forbidden_trailer_field(name)
+                || HeaderName::from_bytes(name.as_bytes()).is_err()
+            {
+                continue;
+            }
+            if !names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Whether the client request advertised support for trailers on an HTTP/1.1
+/// response (`TE: trailers`). HTTP/2 clients do not need this negotiation.
+pub(crate) fn client_accepts_trailers(request: &ParsedProxyRequest) -> bool {
+    let token_matches = |value: &str| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
+    };
+    request
+        .request_headers
+        .iter()
+        .filter(|entry| entry.name.eq_ignore_ascii_case("te"))
+        .any(|entry| token_matches(&entry.value))
+        || request
+            .headers
+            .get_all("te")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(token_matches)
 }
 
 pub(crate) fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -722,6 +1004,38 @@ pub(crate) fn map_io_error(error: io::Error) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// P0-2 residual: pre-tunnel writes (the CONNECT 200 answer and plaintext
+    /// error responses) must not hang forever on a peer that stops reading.
+    /// A duplex buffer smaller than the response makes the write block
+    /// deterministically; the write must return a timeout error instead of
+    /// pinning the connection permit.
+    #[tokio::test]
+    async fn pre_tunnel_response_writes_are_bounded_when_the_peer_stops_reading() {
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
+        let _guard = crate::override_timeout_for_test(
+            crate::TimeoutKind::PreTunnelWrite,
+            std::time::Duration::from_millis(50),
+        );
+        let (mut client, _peer) = tokio::io::duplex(64);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            write_plain_text_response(&mut client, StatusCode::BAD_GATEWAY, &"x".repeat(256)),
+        )
+        .await;
+
+        let error = result
+            .expect(
+                "the bounded write must return an error instead of hanging on a \
+             non-reading peer",
+            )
+            .expect_err("a blocked pre-tunnel write must fail with a timeout error");
+        assert!(
+            error.to_lowercase().contains("timed out"),
+            "expected a timeout error, got: {error}"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // should_render_body_as_text (P2-1)
@@ -1183,8 +1497,118 @@ mod tests {
         assert_eq!(decode_body_bytes(&encoded, Some("gzip")), None);
     }
 
+    #[test]
+    fn content_encoding_chain_collects_all_header_lines() {
+        let mut single = HeaderMap::new();
+        single.insert(CONTENT_ENCODING, HeaderValue::from_static("identity, gzip"));
+        assert_eq!(content_encoding_chain(&single).as_deref(), Some("gzip"));
+        let mut multi = HeaderMap::new();
+        multi.append(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        multi.append(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(
+            content_encoding_chain(&multi),
+            content_encoding_chain(&single)
+        );
+        let mut identity_only = HeaderMap::new();
+        identity_only.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        assert!(content_encoding_chain(&identity_only).is_none());
+    }
+
+    #[test]
+    fn trailer_sanitization_removes_pseudo_and_forbidden_fields_for_all_protocols() {
+        let mut headers = HeaderMap::new();
+        headers.insert("grpc-status", HeaderValue::from_static("0"));
+        headers.insert("grpc-message", HeaderValue::from_static("ok"));
+        headers.insert("connection", HeaderValue::from_static("close"));
+        headers.insert("content-length", HeaderValue::from_static("12"));
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert("host", HeaderValue::from_static("example.com"));
+        headers.insert("digest", HeaderValue::from_static("sha-256=stale"));
+        let (sanitized, entries, removed) = sanitize_trailer_headers(&headers, false);
+        assert_eq!(sanitized.get("grpc-status").unwrap(), "0");
+        assert_eq!(sanitized.get("grpc-message").unwrap(), "ok");
+        for forbidden in ["connection", "content-length", "content-type", "host"] {
+            assert!(
+                !sanitized.contains_key(forbidden),
+                "{forbidden} must be removed"
+            );
+            assert!(removed.iter().any(|name| name == forbidden));
+        }
+        assert!(
+            sanitized.contains_key("digest"),
+            "integrity kept when body unchanged"
+        );
+        assert!(entries.iter().any(|entry| entry.name == "grpc-status"));
+
+        let entries = vec![
+            ProxyHeaderEntry {
+                name: ":path".to_string(),
+                value: "/x".to_string(),
+                is_pseudo: Some(true),
+            },
+            ProxyHeaderEntry {
+                name: "grpc-status".to_string(),
+                value: "0".to_string(),
+                is_pseudo: None,
+            },
+            ProxyHeaderEntry {
+                name: "digest".to_string(),
+                value: "sha-256=stale".to_string(),
+                is_pseudo: None,
+            },
+        ];
+        let (sanitized_entries, removed) = sanitize_trailer_entries(&entries, true);
+        assert_eq!(sanitized_entries.len(), 1);
+        assert_eq!(sanitized_entries[0].name, "grpc-status");
+        assert!(removed.contains(&":path".to_string()));
+        assert!(removed.contains(&"digest".to_string()));
+    }
+
+    #[test]
+    fn client_accepts_trailers_parses_te_tokens() {
+        let request = &mut test_parsed_request_with_te("gzip, TRAILERS");
+        assert!(client_accepts_trailers(request));
+        let request = &mut test_parsed_request_with_te("deflate");
+        assert!(!client_accepts_trailers(request));
+    }
+
+    fn test_parsed_request_with_te(value: &str) -> ParsedProxyRequest {
+        let mut request = ParsedProxyRequest {
+            body: Vec::new(),
+            body_size_bytes: 0,
+            body_truncated: false,
+            client_address: None,
+            headers: HeaderMap::new(),
+            host: "example.com".to_string(),
+            method: Method::GET,
+            path: "/".to_string(),
+            protocol: "http".to_string(),
+            query_params: Vec::new(),
+            raw_request: String::new(),
+            request_headers: vec![ProxyHeaderEntry {
+                name: "te".to_string(),
+                value: value.to_string(),
+                is_pseudo: None,
+            }],
+            request_id: "te-test".to_string(),
+            url: Url::parse("http://example.com/").unwrap(),
+            tls_cipher_suite: None,
+            tls_protocol: None,
+        };
+        request.headers = build_upstream_headers_from_entries(&request.request_headers).unwrap();
+        request
+    }
+
     // The cap must not disturb the normal path: a compressed body that decodes
     // well below it still round-trips exactly.
+    #[test]
+    fn decode_body_bytes_decodes_concatenated_gzip_members() {
+        let mut encoded = encode_gzip(b"first-member|");
+        encoded.extend_from_slice(&encode_gzip(b"second-member"));
+        let decoded = decode_body_bytes(&encoded, Some("gzip")).expect("multi-member gzip decodes");
+        assert_eq!(decoded, b"first-member|second-member");
+    }
+
     #[test]
     fn decode_body_bytes_gzip_roundtrips_under_the_cap() {
         let plain: Vec<u8> = (0..100_000u32).flat_map(|i| i.to_le_bytes()).collect();
@@ -1192,5 +1616,213 @@ mod tests {
 
         let decoded = decode_body_bytes(&encoded, Some("gzip")).expect("gzip decodes");
         assert_eq!(decoded, plain);
+    }
+
+    // -----------------------------------------------------------------------
+    // Body layer provenance (HTTP Content-Encoding removal)
+    // -----------------------------------------------------------------------
+
+    fn body_headers(encodings: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        for encoding in encodings {
+            headers.append(
+                CONTENT_ENCODING,
+                HeaderValue::from_str(encoding).expect("valid test header"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn build_body_reference_marks_missing_or_identity_encoding_as_identity() {
+        let plain = b"plain body";
+
+        let reference = build_body_reference(plain, &body_headers(&[]), plain.len(), false)
+            .expect("non-empty body yields a reference");
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Identity));
+        assert_eq!(reference.inline_text().as_deref(), Some("plain body"));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+
+        let reference =
+            build_body_reference(plain, &body_headers(&["  IDENTITY "]), plain.len(), false)
+                .expect("non-empty body yields a reference");
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Identity));
+        assert_eq!(reference.inline_text().as_deref(), Some("plain body"));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+
+        // An empty body still means "no body reference" even with a declared
+        // encoding; the state column, not the reference, records emptiness.
+        assert!(build_body_reference(b"", &body_headers(&["gzip"]), 0, false).is_none());
+    }
+
+    #[test]
+    fn build_body_reference_marks_successful_single_encoding_decode_as_decoded() {
+        let plain = b"{\"grpc\":true}";
+        let encoded = encode_gzip(plain);
+        let reference =
+            build_body_reference(&encoded, &body_headers(&["gzip"]), encoded.len(), false)
+                .expect("non-empty body yields a reference");
+
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Decoded));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+        assert_eq!(reference.inline_text().as_deref(), Some("{\"grpc\":true}"));
+        // Byte output still matches the legacy decoder exactly.
+        assert_eq!(
+            reference.read_bytes().unwrap(),
+            decode_body_bytes(&encoded, Some("gzip")).unwrap()
+        );
+    }
+
+    #[test]
+    fn build_body_reference_marks_failed_decode_undecoded_and_keeps_raw_bytes() {
+        // A single non-identity encoding whose decode attempt fails keeps the
+        // raw bytes, and the source says so instead of claiming decoded.
+        let corrupt_gzip = b"\x1f\x8bnot-a-gzip-stream";
+        let reference = build_body_reference(
+            corrupt_gzip,
+            &body_headers(&["gzip"]),
+            corrupt_gzip.len(),
+            false,
+        )
+        .expect("non-empty body yields a reference");
+        assert_eq!(
+            reference.body_layer_source,
+            Some(BodyLayerSource::Undecoded)
+        );
+        assert_eq!(reference.read_bytes().unwrap(), corrupt_gzip);
+        assert!(reference.inline_text().is_none());
+
+        let unsupported_plain = b"not actually zstd";
+        let reference = build_body_reference(
+            unsupported_plain,
+            &body_headers(&["zstd"]),
+            unsupported_plain.len(),
+            false,
+        )
+        .expect("non-empty body yields a reference");
+        assert_eq!(
+            reference.body_layer_source,
+            Some(BodyLayerSource::Undecoded)
+        );
+        assert_eq!(reference.read_bytes().unwrap(), unsupported_plain);
+        // Text rendering of the preserved raw UTF-8 bytes is unchanged.
+        assert_eq!(
+            reference.inline_text().as_deref(),
+            Some("not actually zstd")
+        );
+    }
+
+    #[test]
+    fn build_body_reference_marks_merged_or_multi_line_encoding_unknown() {
+        let plain = b"{\"token\":\"synthetic\"}";
+        let encoded = encode_gzip(plain);
+
+        // One comma-merged header: the legacy decoder splits and decodes it,
+        // so the bytes must stay decoded, but the source is not proven.
+        let merged = body_headers(&["identity, gzip"]);
+        let reference = build_body_reference(&encoded, &merged, encoded.len(), false).unwrap();
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Unknown));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+        assert_eq!(
+            reference.read_bytes().unwrap(),
+            decode_body_bytes(&encoded, Some("identity, gzip")).unwrap()
+        );
+
+        // Two header lines where the first is gzip: the legacy path only passes
+        // the first line down, so the bytes stay decoded, but the full declared
+        // chain (gzip + br) was not proven to be removed -> unknown.
+        let multi = body_headers(&["gzip", "br"]);
+        let reference = build_body_reference(&encoded, &multi, encoded.len(), false).unwrap();
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Unknown));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+
+        // Two header lines where the first is identity: the legacy path leaves
+        // the compressed bytes untouched. Unknown marks that the declared gzip
+        // layer was not removed; the body bytes themselves must be unchanged.
+        let identity_first = body_headers(&["identity", "gzip"]);
+        let reference =
+            build_body_reference(&encoded, &identity_first, encoded.len(), false).unwrap();
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Unknown));
+        assert_eq!(reference.read_bytes().unwrap(), encoded);
+        assert!(reference.inline_text().is_none());
+
+        // A comma chain that is entirely identity is still unproven.
+        let identity_chain = body_headers(&["identity, identity"]);
+        let reference = build_body_reference(plain, &identity_chain, plain.len(), false).unwrap();
+        assert_eq!(reference.body_layer_source, Some(BodyLayerSource::Unknown));
+        assert_eq!(reference.read_bytes().unwrap(), plain);
+    }
+
+    #[test]
+    fn body_layer_source_serialization_and_legacy_serialized_fields() {
+        let encoded = encode_gzip(b"payload");
+        let decoded =
+            build_body_reference(&encoded, &body_headers(&["gzip"]), encoded.len(), false)
+                .expect("reference");
+        let value = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(value["bodyLayerSource"], "decoded");
+        assert_eq!(value["inlineText"], "payload");
+
+        // Constructors used by legacy callers keep accepting `None`; the
+        // serialized field is then omitted entirely.
+        let legacy = ProxyBodyReference::from_decoded_bytes(
+            b"legacy".to_vec(),
+            Some("text/plain".to_string()),
+            6,
+            false,
+            true,
+            None,
+        );
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("bodyLayerSource").is_none());
+
+        // `from_serialized_fields` stays compatible with old field sets and
+        // can carry the provenance when it is present.
+        let restored = ProxyBodyReference::from_serialized_fields(
+            Some("legacy".to_string()),
+            None,
+            Some("text/plain".to_string()),
+            Some("utf-8".to_string()),
+            6,
+            false,
+            None,
+            Some(BodyLayerSource::Identity),
+        )
+        .expect("legacy inline text decodes");
+        assert_eq!(restored.body_layer_source, Some(BodyLayerSource::Identity));
+        assert_eq!(restored.inline_text().as_deref(), Some("legacy"));
+
+        let old_row = ProxyBodyReference::from_serialized_fields(
+            Some("old row".to_string()),
+            None,
+            None,
+            Some("utf-8".to_string()),
+            7,
+            false,
+            None,
+            None,
+        )
+        .expect("old rows without body_layer_source still decode");
+        assert_eq!(old_row.body_layer_source, None);
+        assert_eq!(old_row.inline_text().as_deref(), Some("old row"));
+        let value = serde_json::to_value(&old_row).unwrap();
+        assert!(value.get("bodyLayerSource").is_none());
+
+        // A legacy row whose fields include file metadata still round-trips.
+        let file_row = ProxyBodyReference::from_serialized_fields(
+            None,
+            Some("aGVsbG8=".to_string()),
+            Some("application/octet-stream".to_string()),
+            Some("utf-8".to_string()),
+            5,
+            false,
+            Some("/tmp/not-used-in-unit-test.bin".to_string()),
+            Some(BodyLayerSource::Undecoded),
+        )
+        .expect("file path row");
+        assert_eq!(file_row.body_layer_source, Some(BodyLayerSource::Undecoded));
+        assert_eq!(file_row.file_path(), Some("/tmp/not-used-in-unit-test.bin"));
+        assert_eq!(file_row.encoding.as_deref(), Some("utf-8"));
     }
 }

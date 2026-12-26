@@ -14,10 +14,12 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+aiproxy-adb = { path = "../../../crates/adb" }
 aiproxy-capture-store = { path = "../../../crates/capture-store" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 aiproxy-db = { path = "../../../crates/db" }
 aiproxy-mcp = { path = "../../../crates/mcp-server" }
+aiproxy-protobuf = { path = "../../../crates/protobuf" }
 aiproxy-proxy-core = { path = "../../../crates/proxy-core" }
 aiproxy-rule-engine = { path = "../../../crates/rule-engine" }
 aiproxy-sys-util = { path = "../../../crates/sys-util" }
@@ -25,19 +27,20 @@ aiproxy-tls-manager = { path = "../../../crates/tls-manager" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
-sha2 = "0.10"
-toml_edit = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+sha2 = "0.11"
+toml_edit = "0.25"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
 tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2.7.0"
+tauri-plugin-dialog = "2.9.0"
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["sync"] }
-dirs = "6"
+dirs = "7"
 mime_guess = "2"
 percent-encoding = "2"
+protox = "0.10"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
@@ -45,10 +48,11 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "json"]
 tracing-appender = "0.2"
 rust-i18n = "4"
 sys-locale = "0.3"
-base64 = "0.22"
-interprocess = { version = "2.4.7", features = ["tokio"] }
-aiproxy-agent-control = { version = "0.15.0", path = "../../../crates/agent-control" }
+base64 = "0.23"
+interprocess = { version = "2.4.11", features = ["tokio"] }
+aiproxy-agent-control = { version = "0.21.1", path = "../../../crates/agent-control" }
 tauri-plugin-single-instance = "2"
+thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW for export writes: refuse a symbolic link in the final path
@@ -56,12 +60,14 @@ tauri-plugin-single-instance = "2"
 libc = "0.2"
 
 [dev-dependencies]
+prost = "0.14"
+prost-types = "0.14"
 tempfile = "3"
 tokio = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinInet", "Win32_Globalization"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinInet", "Win32_Globalization"] }
 winreg = "0.56"
 
 [features]

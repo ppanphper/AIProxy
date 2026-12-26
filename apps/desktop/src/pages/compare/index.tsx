@@ -145,6 +145,13 @@ export function ComparePage() {
       {cmp.compareMode === "request" && cmp.detailState.error ? (
         <Alert severity="error">{cmp.detailState.error}</Alert>
       ) : null}
+      {cmp.compareMode === "request" && cmp.protobufCompareNotice ? (
+        <Alert severity="warning">
+          {cmp.protobufCompareNotice === "typeUnconfirmed"
+            ? t("comparePage.protobufTypeUnconfirmed")
+            : t("comparePage.protobufDecodeFailed")}
+        </Alert>
+      ) : null}
       <Box
         sx={{
           display: "grid",
@@ -227,7 +234,7 @@ export function ComparePage() {
           model={cmp.aiSettings?.model}
           mutationData={cmp.summaryMutation.data?.summary}
           mutationError={cmp.summaryMutation.error}
-          onConfigure={() => navigate("/settings")}
+          onConfigure={() => navigate("/settings?section=ai")}
         />
       </Box>
       <Dialog

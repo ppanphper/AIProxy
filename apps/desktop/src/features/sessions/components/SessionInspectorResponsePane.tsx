@@ -25,9 +25,15 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { ScriptDecoderRef, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
+import {
+  isProtobufSession,
+  type ScriptDecoderRef,
+  type SessionDetail,
+  type SessionSummary,
+} from "@aiproxy/shared-types";
 
 import { useI18n } from "@/i18n";
+import { copyText } from "@/lib/clipboard";
 import { SessionInspectorJsonTree } from "./SessionInspectorJsonTree";
 import { SessionInspectorAutomationPane } from "./SessionInspectorAutomationPane";
 import { SessionInspectorDecodedView } from "./SessionInspectorDecodedView";
@@ -54,6 +60,7 @@ import {
 } from "./session-inspector.helpers";
 import { isWebSocketSession } from "./session-inspector.helpers";
 import { SessionInspectorMediaPreview } from "./SessionInspectorMediaPreview";
+import { SessionInspectorProtobufPane } from "./SessionInspectorProtobufPane";
 import { SearchBar } from "./SearchBar";
 import { useSearchController } from "./use-search-controller";
 import { useSessionDetailFetching } from "../use-session-detail";
@@ -108,6 +115,9 @@ function getVisibleResponseTabs(
   if (isWebSocketSession(session)) {
     const tabs: ResponseInspectorTab[] = ["overview", "messages", "headers", "raw"];
     if (hasTrailers) tabs.push("trailers");
+    if (isProtobufSession(session, detail)) {
+      tabs.splice(tabs.indexOf("overview") + 1, 0, "protobuf");
+    }
     return tabs;
   }
 
@@ -137,6 +147,9 @@ function getVisibleResponseTabs(
   }
 
   if (hasTrailers) tabs.push("trailers");
+  if (isProtobufSession(session, detail)) {
+    tabs.splice(tabs.indexOf("overview") + 1, 0, "protobuf");
+  }
   return tabs;
 }
 
@@ -171,7 +184,7 @@ export const SessionInspectorResponsePane = forwardRef<
 ) {
   const { t } = useI18n();
   const [isSearchOpen, setIsSearchOpen] = useState(false);
-  const [snackbarOpen, setSnackbarOpen] = useState(false);
+  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const searchController = useSearchController();
   const decodersQuery = useScriptDecoders(session);
   const responseDecoder = decodersQuery.data?.response ?? null;
@@ -193,7 +206,7 @@ export const SessionInspectorResponsePane = forwardRef<
 
   useEffect(() => {
     setIsSearchOpen(false);
-    setSnackbarOpen(false);
+    setSnackbarMessage(null);
   }, [session.id]);
 
   useEffect(() => {
@@ -282,9 +295,12 @@ export const SessionInspectorResponsePane = forwardRef<
 
   const handleCopy = useCallback(async () => {
     if (!copyValue) return;
-    await navigator.clipboard?.writeText(copyValue);
-    setSnackbarOpen(true);
-  }, [copyValue]);
+    await copyText(copyValue, {
+      successMessage: t("contextMenu.copiedToClipboard"),
+      failureMessage: t("contextMenu.copyFailed"),
+      notify: (message) => setSnackbarMessage(message),
+    });
+  }, [copyValue, t]);
 
   const closeSearch = useCallback(() => {
     setIsSearchOpen(false);
@@ -330,6 +346,9 @@ export const SessionInspectorResponsePane = forwardRef<
           variant="scrollable"
         >
           <Tab label={t("inspector.response.tabs.overview")} value="overview" />
+          {visibleTabs.includes("protobuf") ? (
+            <Tab label={t("inspector.response.tabs.protobuf")} value="protobuf" />
+          ) : null}
           {visibleTabs.includes("preview") ? (
             <Tab label={t("inspector.response.tabs.preview")} value="preview" />
           ) : null}
@@ -478,9 +497,9 @@ export const SessionInspectorResponsePane = forwardRef<
       ) : null}
       <Snackbar
         autoHideDuration={1800}
-        message={t("contextMenu.copiedToClipboard")}
-        onClose={() => setSnackbarOpen(false)}
-        open={snackbarOpen}
+        message={snackbarMessage}
+        onClose={() => setSnackbarMessage(null)}
+        open={snackbarMessage !== null}
       />
     </Stack>
   );
@@ -537,6 +556,10 @@ function ResponseTabContent({
 
   if (responseTab === "overview") {
     return <SessionInspectorOverview detail={detail} session={session} />;
+  }
+
+  if (responseTab === "protobuf") {
+    return <SessionInspectorProtobufPane detail={detail} part="response" session={session} />;
   }
 
   if (responseTab === "preview") {

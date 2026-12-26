@@ -27,9 +27,9 @@ use crate::bootstrap::AppState;
 use crate::commands::{
     disable_system_proxy_impl, enable_system_proxy_impl, generate_root_certificate_impl,
     get_certificate_status_impl, launch_certificate_installer_impl,
-    open_certificate_install_guide_impl, remove_certificate_trust_impl, start_proxy_impl,
-    stop_proxy_impl, update_workspace_impl, GenerateRootCertificateInput, StartProxyInput,
-    StopProxyInput, UpdateWorkspaceInput,
+    open_certificate_install_guide_impl, remove_certificate_trust_impl, start_proxy_locked,
+    stop_proxy_locked, update_workspace_impl, GenerateRootCertificateInput, StartProxyInput,
+    UpdateWorkspaceInput,
 };
 
 static SERVER: OnceLock<Mutex<Option<ControlServerState>>> = OnceLock::new();
@@ -188,8 +188,8 @@ fn handle_connection(
         Ok(data) => ControlResponse::success(request_id, data),
         Err(error) => ControlResponse::failure(request_id, error),
     };
-    if is_write {
-        if let Err(error) = append_control_audit(
+    if is_write
+        && let Err(error) = append_control_audit(
             &data_dir,
             &client_name,
             &client_version,
@@ -197,26 +197,26 @@ fn handle_connection(
             &action_summary,
             started,
             &response,
-        ) {
-            tracing::error!(
-                component = "desktop.agent_control",
-                event = "control_audit_write_failed",
-                method,
-                error = %error,
-                "control_audit_write_failed"
-            );
-            // Preflight should make this rare. If the action already ran, tell
-            // the Agent not to retry blindly rather than returning a false
-            // success without an audit trail.
-            if response.ok {
-                response = ControlResponse::failure(
+        )
+    {
+        tracing::error!(
+            component = "desktop.agent_control",
+            event = "control_audit_write_failed",
+            method,
+            error = %error,
+            "control_audit_write_failed"
+        );
+        // Preflight should make this rare. If the action already ran, tell
+        // the Agent not to retry blindly rather than returning a false
+        // success without an audit trail.
+        if response.ok {
+            response = ControlResponse::failure(
                     response.request_id,
                     ControlError::new(
                         "AUDIT_UNAVAILABLE",
                         "The action completed, but its Agent audit entry could not be written. Check AIProxy state before retrying a non-idempotent action, and fix the data-directory permissions.",
                     ),
                 );
-            }
         }
     }
     let response = cap_response_size(response);
@@ -338,6 +338,8 @@ fn remember_control_action(event: &Value) {
 /// invisible. The renderer deduplicates by `eventId` against live events.
 #[tauri::command]
 pub fn get_recent_agent_control_actions() -> Vec<Value> {
+    // Kept synchronous (P1-3 allowlist): clones the bounded (20-entry)
+    // in-memory replay buffer; no DB, file, or subprocess work.
     RECENT_CONTROL_ACTIONS
         .get_or_init(|| Mutex::new(VecDeque::new()))
         .lock()
@@ -966,15 +968,7 @@ async fn dispatch(
             )
             .await
             .map_err(control_error)?;
-            Ok(json!({
-                "status": status,
-                "userActionRequired": !status.trusted,
-                "nextStep": if status.trusted {
-                    "Certificate is trusted. SSL capture can be enabled."
-                } else {
-                    "Call open_certificate_installer and have the user complete the platform certificate-trust prompt."
-                }
-            }))
+            Ok(generate_certificate_payload(&status))
         }
         ControlOperation::OpenCertificateInstaller => {
             let guide_state = Arc::clone(&state);
@@ -1223,9 +1217,21 @@ fn agent_rule_control_error(error: crate::agent_rules::AgentRuleError) -> Contro
 }
 
 #[tauri::command]
-pub fn clear_agent_rules(state: tauri::State<'_, Arc<AppState>>) -> Result<Value, String> {
-    let result = state.read_agent_rule_registry().clear();
-    serde_json::to_value(result).map_err(|error| format!("serialize Agent rule cleanup: {error}"))
+pub async fn clear_agent_rules(state: tauri::State<'_, Arc<AppState>>) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    clear_agent_rules_offloaded(state).await
+}
+
+/// P1-3: `AgentRuleRegistry::clear` drains auxiliary rules and removes their
+/// mock-body files from disk under the registry mutation lock. Offload the
+/// whole cleanup so file I/O never runs on the IPC path.
+async fn clear_agent_rules_offloaded(state: Arc<AppState>) -> Result<Value, String> {
+    crate::commands::common::run_blocking_command("clear_agent_rules", move || {
+        let result = state.read_agent_rule_registry().clear();
+        serde_json::to_value(result)
+            .map_err(|error| format!("serialize Agent rule cleanup: {error}"))
+    })
+    .await
 }
 
 fn read_diagnostic_logs(
@@ -1297,15 +1303,29 @@ fn read_app_log_evidence(
     level: DiagnosticLogLevel,
     max_lines: usize,
 ) -> Result<Vec<Value>, ControlError> {
+    read_app_log_evidence_for_files(
+        &crate::dev_logger::diagnostic_log_files(),
+        query,
+        level,
+        max_lines,
+    )
+}
+
+fn read_app_log_evidence_for_files(
+    files: &[PathBuf],
+    query: Option<&str>,
+    level: DiagnosticLogLevel,
+    max_lines: usize,
+) -> Result<Vec<Value>, ControlError> {
     let mut remaining_lines = max_lines;
     let mut remaining_bytes = DIAGNOSTIC_LOG_MAX_BYTES;
     let mut evidence = Vec::new();
-    for path in crate::dev_logger::diagnostic_log_files() {
+    for path in files {
         let mut file_evidence = DiagnosticFileEvidence {
             path: path.display().to_string(),
             ..DiagnosticFileEvidence::default()
         };
-        let file = match std::fs::File::open(&path) {
+        let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -1448,18 +1468,7 @@ async fn get_status(state: Arc<AppState>) -> Result<Value, ControlError> {
         .read_workspace_manager()
         .list()
         .iter()
-        .map(|workspace| {
-            let runtime_status = if status.active_workspace_id.as_deref() == Some(&workspace.id) {
-                if status.running {
-                    "running"
-                } else {
-                    "stopped"
-                }
-            } else {
-                "unknown"
-            };
-            workspace_status_json(workspace, runtime_status)
-        })
+        .map(|workspace| workspace_status_json(workspace, &status))
         .collect::<Vec<_>>();
     let cert_state = Arc::clone(&state);
     let certificate =
@@ -1501,17 +1510,30 @@ fn next_steps(
     status: &crate::bootstrap::BootstrapStatus,
     certificate: &crate::bootstrap::CertificateStateSnapshot,
 ) -> Vec<&'static str> {
+    let trusted = certificate.trusted && !certificate.trust_check_failed;
     let mut steps = Vec::new();
     if certificate.cert_path.is_none() {
         steps.push("Generate a root certificate.");
     }
-    if certificate.cert_path.is_some() && !certificate.trusted {
-        steps.push("Open the certificate installer and complete platform trust.");
+    if certificate.cert_path.is_some() && !trusted {
+        if certificate.trust_check_failed {
+            // O-2: an unverifiable probe must not send the user through the
+            // install/trust prompt; ask for a retry/diagnosis instead.
+            steps.push("Could not verify certificate trust on this platform. Retry the certificate status check instead of reinstalling the certificate.");
+        } else {
+            steps.push("Open the certificate installer and complete platform trust.");
+        }
     }
     if !status.running {
         steps.push("Start capture using the saved workspace configuration.");
-    } else if status.ssl_enabled && !certificate.trusted {
-        steps.push("HTTPS clients will reject interception until the root certificate is trusted.");
+    } else if status.ssl_enabled && !trusted {
+        if certificate.trust_check_failed {
+            steps.push("HTTPS interception could not be verified: the certificate trust probe failed. Retry the certificate status check.");
+        } else {
+            steps.push(
+                "HTTPS clients will reject interception until the root certificate is trusted.",
+            );
+        }
     }
     if status.running && !status.system_proxy_enabled {
         steps.push("Optionally enable the system proxy after certificate trust is verified.");
@@ -1519,10 +1541,58 @@ fn next_steps(
     steps
 }
 
+/// O-2: GenerateCertificate payload. A failed trust probe is "unknown", not
+/// "not trusted": keep `trusted=false` as the conservative status but do not
+/// tell the Agent to send the user into the installer based on that alone.
+fn generate_certificate_payload(status: &crate::bootstrap::CertificateStateSnapshot) -> Value {
+    let trusted = status.trusted && !status.trust_check_failed;
+    let next_step = if trusted {
+        "Certificate is trusted. SSL capture can be enabled."
+    } else if status.trust_check_failed {
+        "Could not verify certificate trust on this platform. Retry certificate status and diagnostics before asking the user to reinstall the certificate."
+    } else {
+        "Call open_certificate_installer and have the user complete the platform certificate-trust prompt."
+    };
+    json!({
+        "status": status,
+        "userActionRequired": !trusted,
+        "nextStep": next_step,
+    })
+}
+
+/// O-2: start_capture warnings. A failed trust probe is surfaced as an
+/// unverified state with its reason, never as an explicit "not trusted" warning
+/// that implies the user has to install/trust the certificate again.
+fn start_capture_warnings(
+    ssl_enabled: bool,
+    certificate: &crate::bootstrap::CertificateStateSnapshot,
+) -> Vec<String> {
+    let trusted = certificate.trusted && !certificate.trust_check_failed;
+    if !ssl_enabled || trusted {
+        return Vec::new();
+    }
+    if certificate.trust_check_failed {
+        let reason = certificate
+            .trust_error
+            .as_deref()
+            .unwrap_or("unknown probe failure");
+        return vec![format!(
+            "Capture is running, but certificate trust could not be verified on this platform ({reason}). Retry the certificate status check; do not reinstall the certificate based on this failure alone."
+        )];
+    }
+    vec![
+        "Capture is running, but the root certificate is not trusted. HTTPS clients will reject intercepted connections until trust is installed."
+            .to_string(),
+    ]
+}
+
 async fn configure_workspace(
     state: Arc<AppState>,
     params: ConfigureWorkspaceParams,
 ) -> Result<Value, ControlError> {
+    // Keep the apply decision and the restart in the same lifecycle operation.
+    // Otherwise a stop during persistence can be undone by the stale decision.
+    let guard = state.proxy_op_lock().lock().await;
     let status = state.read_status();
     let workspace_id = params
         .workspace_id
@@ -1586,7 +1656,7 @@ async fn configure_workspace(
             "The workspace configuration was saved and will apply on the next capture start."
         };
         return Ok(json!({
-            "workspace": workspace_status_json(&workspace, "unknown"),
+            "workspace": workspace_status_json(&workspace, &status),
             "saved": true,
             "applied": false,
             "restarted": false,
@@ -1594,7 +1664,7 @@ async fn configure_workspace(
         }));
     }
 
-    match start_proxy_impl(
+    let restart = start_proxy_locked(
         StartProxyInput {
             workspace_id,
             port: Some(workspace.proxy_port),
@@ -1602,18 +1672,22 @@ async fn configure_workspace(
             enable_http2: Some(workspace.http2_enabled),
         },
         Arc::clone(&state),
+        &guard,
     )
-    .await
-    {
+    .await;
+    // Restart recovery can restore the OS proxy and update the workspace's
+    // saved preference, even when the restart itself returns an error.
+    let workspace = current_workspace_status(&state, &workspace.id)?;
+    match restart {
         Ok(proxy_status) => Ok(json!({
-            "workspace": workspace_status_json(&workspace, "running"),
+            "workspace": workspace,
             "saved": true,
             "applied": true,
             "restarted": true,
             "proxyStatus": proxy_status,
         })),
         Err(error) => Ok(json!({
-            "workspace": workspace_status_json(&workspace, "unknown"),
+            "workspace": workspace,
             "saved": true,
             "applied": false,
             "restarted": false,
@@ -1627,6 +1701,7 @@ async fn start_capture(
     state: Arc<AppState>,
     workspace_id: Option<String>,
 ) -> Result<Value, ControlError> {
+    let guard = state.proxy_op_lock().lock().await;
     let status = state.read_status();
     let workspace_id = workspace_id
         .or_else(|| status.active_workspace_id.clone())
@@ -1640,7 +1715,7 @@ async fn start_capture(
                 format!("Workspace not found: {workspace_id}"),
             )
         })?;
-    let started = start_proxy_impl(
+    let started = start_proxy_locked(
         StartProxyInput {
             workspace_id,
             port: Some(workspace.proxy_port),
@@ -1648,9 +1723,11 @@ async fn start_capture(
             enable_http2: Some(workspace.http2_enabled),
         },
         Arc::clone(&state),
+        &guard,
     )
     .await
     .map_err(control_error)?;
+    drop(guard);
     let cert_state = Arc::clone(&state);
     let certificate =
         tauri::async_runtime::spawn_blocking(move || get_certificate_status_impl(cert_state))
@@ -1662,12 +1739,7 @@ async fn start_capture(
                 )
             })?
             .map_err(control_error)?;
-    let mut warnings = Vec::new();
-    if started.ssl_enabled && !certificate.trusted {
-        warnings.push(
-            "Capture is running, but the root certificate is not trusted. HTTPS clients will reject intercepted connections until trust is installed.",
-        );
-    }
+    let warnings = start_capture_warnings(started.ssl_enabled, &certificate);
     Ok(json!({
         "status": started,
         "certificate": certificate,
@@ -1679,19 +1751,13 @@ async fn stop_capture(
     state: Arc<AppState>,
     workspace_id: Option<String>,
 ) -> Result<Value, ControlError> {
+    let guard = state.proxy_op_lock().lock().await;
     let active_workspace_id = state
         .read_status()
         .active_workspace_id
         .unwrap_or_else(|| "default".to_string());
     ensure_active_workspace(workspace_id.as_deref(), &active_workspace_id)?;
-    let status = stop_proxy_impl(
-        StopProxyInput {
-            workspace_id: active_workspace_id,
-        },
-        Arc::clone(&state),
-    )
-    .await
-    .map_err(control_error)?;
+    let status = stop_proxy_locked(&state, active_workspace_id, "agent_request", &guard).await;
     Ok(stop_capture_payload(status))
 }
 
@@ -1972,27 +2038,41 @@ fn validate_id(id: &str, field: &str) -> Result<(), ControlError> {
 
 fn control_error(error: impl Into<String>) -> ControlError {
     let message = error.into();
-    if let Ok(value) = serde_json::from_str::<Value>(&message) {
-        if let (Some(code), Some(message)) = (
+    if let Ok(value) = serde_json::from_str::<Value>(&message)
+        && let (Some(code), Some(message)) = (
             value.get("code").and_then(Value::as_str),
             value.get("message").and_then(Value::as_str),
-        ) {
-            let mut control_error = ControlError::new(code, message);
-            if let Some(details) = value.get("details") {
-                control_error = control_error.with_details(details.clone());
-            }
-            return control_error;
+        )
+    {
+        let mut control_error = ControlError::new(code, message);
+        if let Some(details) = value.get("details") {
+            control_error = control_error.with_details(details.clone());
         }
+        return control_error;
     }
     ControlError::new("INTERNAL_ERROR", message)
+}
+
+fn current_workspace_status(state: &AppState, id: &str) -> Result<Value, ControlError> {
+    let workspace = state.read_workspace_manager().load(id).ok_or_else(|| {
+        ControlError::new("WORKSPACE_NOT_FOUND", format!("Workspace not found: {id}"))
+    })?;
+    Ok(workspace_status_json(&workspace, &state.read_status()))
 }
 
 /// Return only workspace state that is useful for Agent decisions. In
 /// particular, never include upstream-proxy credentials in a control response.
 fn workspace_status_json(
     workspace: &crate::workspace::WorkspaceData,
-    runtime_status: &str,
+    status: &crate::bootstrap::BootstrapStatus,
 ) -> Value {
+    let runtime_status = if status.active_workspace_id.as_deref() != Some(workspace.id.as_str()) {
+        "unknown"
+    } else if status.running {
+        "running"
+    } else {
+        "stopped"
+    };
     json!({
         "workspaceId": workspace.id,
         "name": workspace.name,
@@ -2351,6 +2431,187 @@ mod tests {
         assert_eq!(payload["warnings"][0], "restore failed");
     }
 
+    fn certificate_snapshot(
+        cert_path: Option<&str>,
+        trusted: bool,
+        trust_check_failed: bool,
+        trust_error: Option<&str>,
+    ) -> crate::bootstrap::CertificateStateSnapshot {
+        crate::bootstrap::CertificateStateSnapshot {
+            cert_path: cert_path.map(str::to_string),
+            fingerprint: cert_path.map(|_| "AA:BB".to_string()),
+            trusted,
+            platform: "windows".to_string(),
+            trust_check_failed,
+            trust_error: trust_error.map(str::to_string),
+        }
+    }
+
+    // O-2: Agent control diagnostics must not send an Agent through the
+    // install/trust prompt when the platform trust probe failed (Unknown).
+    #[test]
+    fn next_steps_unknown_trust_probe_does_not_ask_for_install() {
+        let status = crate::bootstrap::BootstrapStatus::default();
+        let certificate = certificate_snapshot(
+            Some("cert.pem"),
+            false,
+            true,
+            Some("powershell trust check: exit code Some(5): access denied"),
+        );
+
+        let steps = next_steps(&status, &certificate);
+
+        assert!(steps
+            .iter()
+            .any(|step| step.contains("Could not verify certificate trust on this platform.")));
+        assert!(steps.iter().any(
+            |step| step.contains("Retry the certificate status check instead of reinstalling")
+        ));
+        assert!(!steps
+            .iter()
+            .any(|step| step.contains("Open the certificate installer")));
+        assert!(!steps
+            .iter()
+            .any(|step| step.contains("until the root certificate is trusted")));
+    }
+
+    #[test]
+    fn next_steps_not_trusted_keeps_install_and_ssl_warnings() {
+        let status = crate::bootstrap::BootstrapStatus {
+            running: true,
+            ssl_enabled: true,
+            system_proxy_enabled: true,
+            ..crate::bootstrap::BootstrapStatus::default()
+        };
+        let certificate = certificate_snapshot(Some("cert.pem"), false, false, None);
+
+        let steps = next_steps(&status, &certificate);
+
+        assert!(steps
+            .iter()
+            .any(|step| step == &"Open the certificate installer and complete platform trust."));
+        assert!(steps.iter().any(|step| {
+            step == &"HTTPS clients will reject interception until the root certificate is trusted."
+        }));
+        assert!(!steps.iter().any(|step| step.contains("Could not verify")));
+
+        // Unknown wins even if a backend conservatively reports trusted=true.
+        let unknown = certificate_snapshot(Some("cert.pem"), true, true, Some("probe crashed"));
+        let unknown_steps = next_steps(&status, &unknown);
+        assert!(unknown_steps
+            .iter()
+            .any(|step| step.contains("Could not verify certificate trust on this platform.")));
+        assert!(!unknown_steps
+            .iter()
+            .any(|step| step.contains("Open the certificate installer")));
+    }
+
+    #[test]
+    fn next_steps_trusted_is_clean() {
+        let status = crate::bootstrap::BootstrapStatus {
+            running: true,
+            ssl_enabled: true,
+            system_proxy_enabled: true,
+            ..crate::bootstrap::BootstrapStatus::default()
+        };
+        let certificate = certificate_snapshot(Some("cert.pem"), true, false, None);
+
+        assert!(next_steps(&status, &certificate).is_empty());
+    }
+
+    #[test]
+    fn generate_certificate_payload_unknown_trust_does_not_direct_to_installer() {
+        let unknown = certificate_snapshot(
+            Some("cert.pem"),
+            false,
+            true,
+            Some("powershell trust check: exit code Some(5): access denied"),
+        );
+        let payload = generate_certificate_payload(&unknown);
+        assert_eq!(payload["userActionRequired"], true);
+        assert_eq!(payload["status"]["trustCheckFailed"], true);
+        assert_eq!(
+            payload["status"]["trustError"],
+            "powershell trust check: exit code Some(5): access denied"
+        );
+        let next_step = payload["nextStep"].as_str().expect("nextStep string");
+        assert!(next_step.contains("Could not verify certificate trust"));
+        assert!(next_step.contains("Retry certificate status and diagnostics"));
+        assert!(!next_step.contains("open_certificate_installer"));
+
+        let unknown_with_trusted =
+            certificate_snapshot(Some("cert.pem"), true, true, Some("probe crashed"));
+        let payload = generate_certificate_payload(&unknown_with_trusted);
+        assert_eq!(payload["userActionRequired"], true);
+        assert!(payload["nextStep"]
+            .as_str()
+            .unwrap()
+            .contains("Could not verify certificate trust"));
+
+        let trusted = generate_certificate_payload(&certificate_snapshot(
+            Some("cert.pem"),
+            true,
+            false,
+            None,
+        ));
+        assert_eq!(trusted["userActionRequired"], false);
+        assert_eq!(
+            trusted["nextStep"],
+            "Certificate is trusted. SSL capture can be enabled."
+        );
+
+        let not_trusted = generate_certificate_payload(&certificate_snapshot(
+            Some("cert.pem"),
+            false,
+            false,
+            None,
+        ));
+        assert_eq!(not_trusted["userActionRequired"], true);
+        assert!(not_trusted["nextStep"]
+            .as_str()
+            .unwrap()
+            .contains("open_certificate_installer"));
+    }
+
+    #[test]
+    fn start_capture_warnings_distinguish_unknown_from_not_trusted() {
+        let unknown = certificate_snapshot(
+            Some("cert.pem"),
+            false,
+            true,
+            Some("powershell trust check: exit code Some(5): access denied"),
+        );
+        let warnings = start_capture_warnings(true, &unknown);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("certificate trust could not be verified"));
+        assert!(warnings[0].contains("powershell trust check: exit code Some(5): access denied"));
+        assert!(warnings[0].contains("do not reinstall"));
+        assert!(!warnings[0].contains("not trusted"));
+
+        let not_trusted = certificate_snapshot(Some("cert.pem"), false, false, None);
+        let warnings = start_capture_warnings(true, &not_trusted);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("root certificate is not trusted"));
+        assert!(warnings[0].contains("until trust is installed"));
+
+        let trusted = certificate_snapshot(Some("cert.pem"), true, false, None);
+        assert!(start_capture_warnings(true, &trusted).is_empty());
+        assert!(start_capture_warnings(false, &not_trusted).is_empty());
+
+        // A failed probe without a reason still warns as unverified.
+        let no_reason = certificate_snapshot(Some("cert.pem"), false, true, None);
+        let warnings = start_capture_warnings(true, &no_reason);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("unknown probe failure"));
+
+        // Unknown wins even if trusted was conservatively reported as true.
+        let unknown_with_trusted =
+            certificate_snapshot(Some("cert.pem"), true, true, Some("probe crashed"));
+        let warnings = start_capture_warnings(true, &unknown_with_trusted);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("certificate trust could not be verified"));
+    }
+
     #[test]
     fn preflight_refuses_a_write_when_the_audit_destination_is_unavailable() {
         let directory = tempfile::tempdir().unwrap();
@@ -2572,16 +2833,10 @@ mod tests {
             contents.push_str(&format!("2026-10-29 ERROR failure-{index}\n"));
         }
         std::fs::write(&rotated_path, contents).unwrap();
-        let previous = std::env::var_os("AIPROXY_DEV_LOG_FILE");
-        std::env::set_var("AIPROXY_DEV_LOG_FILE", &log_path);
+        let files = crate::dev_logger::diagnostic_log_files_for_base_path(&log_path);
 
-        let result = read_app_log_evidence(None, DiagnosticLogLevel::Error, 3);
-
-        match previous {
-            Some(value) => std::env::set_var("AIPROXY_DEV_LOG_FILE", value),
-            None => std::env::remove_var("AIPROXY_DEV_LOG_FILE"),
-        }
-        let evidence = result.unwrap();
+        let evidence =
+            read_app_log_evidence_for_files(&files, None, DiagnosticLogLevel::Error, 3).unwrap();
         assert_eq!(evidence[0]["returnedLines"], 3);
         assert_eq!(evidence[0]["truncated"], true);
         assert_eq!(evidence[0]["lines"][0], "2026-10-29 ERROR failure-4");
@@ -2608,6 +2863,7 @@ mod tests {
     #[test]
     fn workspace_status_omits_upstream_proxy_credentials() {
         let workspace = crate::workspace::WorkspaceData {
+            invalid_settings: Vec::new(),
             id: "default".to_string(),
             name: "Default".to_string(),
             proxy_port: 8888,
@@ -2629,10 +2885,33 @@ mod tests {
             updated_at: "2026-10-26T00:00:00Z".to_string(),
         };
 
-        let rendered = workspace_status_json(&workspace, "unknown").to_string();
+        let rendered = workspace_status_json(&workspace, &Default::default()).to_string();
         assert!(rendered.contains("upstreamProxyEnabled"));
         assert!(!rendered.contains("workspace-user"));
         assert!(!rendered.contains("workspace-secret"));
+    }
+
+    #[test]
+    fn configured_workspace_reports_restored_preference_and_stopped_runtime() {
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let body_store = Arc::new(aiproxy_db::body_store::BodyStore::new(
+            directory.path().join("bodies"),
+        ));
+        let state = AppState::new(Arc::new(Mutex::new(conn)), body_store);
+        let manager = state.read_workspace_manager();
+        manager.set_system_proxy_enabled("default", true).unwrap();
+        state.start_proxy(8888, false, false, "default".to_string());
+        let saved = manager.load("default").unwrap();
+
+        manager.set_system_proxy_enabled(&saved.id, false).unwrap();
+        state.rollback_failed_start(saved.id.clone());
+        let reported = current_workspace_status(&state, &saved.id).unwrap();
+
+        assert!(saved.system_proxy_enabled);
+        assert_eq!(reported["systemProxyEnabled"], false);
+        assert_eq!(reported["runtimeStatus"], "stopped");
     }
 
     #[test]
@@ -2651,6 +2930,29 @@ mod tests {
         assert_eq!(
             error.details.as_ref().unwrap()["capabilities"][0],
             "manageUserAutomation"
+        );
+    }
+
+    // P1-3: the migrated `clear_agent_rules` body must keep the exact
+    // camelCase JSON result while running the cleanup on the blocking pool.
+    #[test]
+    fn clear_agent_rules_async_body_keeps_removed_count_json_contract() {
+        use aiproxy_db::body_store::BodyStore;
+
+        let conn = aiproxy_db::rusqlite::Connection::open_in_memory().unwrap();
+        aiproxy_db::schema::run_migrations(&conn).unwrap();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let body_store = Arc::new(BodyStore::new(directory.path().join("bodies")));
+        body_store.ensure_dir().unwrap();
+        let state = Arc::new(AppState::new(Arc::new(Mutex::new(conn)), body_store));
+
+        let result = tauri::async_runtime::block_on(clear_agent_rules_offloaded(state))
+            .expect("clearing an empty Agent rule registry succeeds");
+        assert_eq!(result["removedCount"], serde_json::json!(0));
+        assert_eq!(
+            result.as_object().map(|object| object.len()),
+            Some(1),
+            "the result shape must stay {{ removedCount }}: {result}"
         );
     }
 }

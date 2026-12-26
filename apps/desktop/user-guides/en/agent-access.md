@@ -15,13 +15,63 @@ aiproxy-capture --data-dir DIR run --port 0
 ```
 
 1. Read the `ready` JSON on stdout and use `proxyUrl` as the test client's HTTP and HTTPS proxy. The proxy listens on loopback only and does not change the system proxy. Port `0` selects an available port; omitting it uses `8888`. Only one capture process can own the directory.
-2. Add a local stdio server in your MCP client with the absolute path to `aiproxy-mcp` and arguments `["--data-dir", "DIR"]`. Reload the client and ask: “Wait for the next failed request and explain why it failed, citing its sessionId.” When `runtimeKind=headless`, the desktop and control channel are expected to be off.
+2. Add a local stdio server in your MCP client with the absolute path to `aiproxy-mcp` and arguments `["--data-dir", "DIR"]`. Reload the client and ask: “Wait for the next failed request and explain why it failed, citing its sessionId.” When `runtimeKind=headless`, the desktop being unavailable is expected; `controlAvailable` becomes true only when this directory explicitly permits capture control.
 3. HTTPS is tunneled by default. To decrypt authorized test hosts, stop capture, run `aiproxy-capture --data-dir DIR ca init` and trust the public certificate at `certPath` only in the test client. Start with `run --port 0 --intercept-host api.example.test`, repeating the flag for additional hosts. Wildcards are rejected and built-in exclusions win. Upstream certificates must be valid. No certificates are installed automatically. Never share the CA private key.
 4. Stop with Ctrl+C or Unix SIGTERM and wait for queued writes. History survives stops and repeated `init`. A heartbeat older than 120 seconds is `unknown`; don't describe historical results as live traffic.
+
+To let the Agent start and stop an isolated capture, run `aiproxy-capture --data-dir DIR agent-access enable --control`; enabling without `--control` remains read-only. After reloading the MCP client, `get_app_status` reports `controlAvailable=true` and the tool list adds `headless_start` and `headless_stop`. Start binds loopback only and accepts exact `interceptHosts`. When a CA is needed it is generated only in this directory and returned as `certPath`; it is never installed or trusted. Stop affects only the run owned by this MCP process and waits for queued writes; it cannot take over a terminal-owned run. MCP exit closes the child pipe and follows the normal drain path. This grant does not permit replay, the system proxy or certificate trust changes, and it does not bypass a terminal `run`. Add `--rules` to grant `manageRules` for rules that disappear with this run: `headless_create_rule`, `headless_list_rules` and `headless_remove_rule`. They support setting/removing response headers, replacing response bodies and mapping to an existing local file, with a 1–3600 second TTL enforced by the capture child. They are never written to the desktop database. `verify` treats a session with rewrite or map traces as insufficient evidence (`RULE_INTERVENTION`), so intervened traffic cannot serve as a clean baseline.
+
+### <a id="headless-verify"></a>Check the evidence of one run in CI (headless)
+
+Every `run` creates a distinct run. The ready JSON, heartbeat and status tool return `runId`. You can pass `--run-id` with 1–128 ASCII letters, digits, `-` or `_`; an existing ID in the directory cannot be reused. A process that crashes, is force-killed or is still running is not a completed run. After a normal stop, `verify` reads that completed run without starting a proxy or sending requests. Draft cases and sessions written outside this run can never supply a passing result.
+
+A check file contains `confirmed` cases; `draft` cases do not count. `request` selects completed sessions by exact method, host and path. If several sessions match and `occurrence` is omitted, no session is selected; supply a 1-based occurrence instead. A `jsonPath` assertion reads only a complete, parsed, decoded response body up to 20 MiB. A truncated capture, an undecoded body, invalid JSON or a missing body cannot pass.
+
+```json
+{
+  "schemaVersion": 1,
+  "cases": [{
+    "id": "orders",
+    "status": "confirmed",
+    "steps": [{
+      "id": "fetch",
+      "request": {"method": "GET", "host": "api.example.test", "path": "/orders"},
+      "assertions": [
+        {"id": "status", "type": "status", "equals": 200},
+        {"id": "offer", "type": "jsonPath", "path": "$.offer", "equals": true},
+        {"id": "fast", "type": "durationMs", "atMost": 800}
+      ]
+    }]
+  }]
+}
+```
+
+After your test command, run `aiproxy-capture --data-dir DIR verify --run-id RUN --check check.json --report-dir reports`. A JSONPath assertion uses either `equals` (including `null`) or `exists`; a duration assertion uses `atLeast` and/or `atMost`. Exit code `0` means there was at least one confirmed assertion and every required assertion passed; `1` means an assertion failed or evidence was insufficient; `2` means the check file was invalid; `3` means the run was missing, not completed, the database was unavailable or a report could not be written. `reports/report.json` and `report.junit.xml` identify the case, step, assertion and session ID. By default they copy no arbitrary response strings or objects, and JUnit reports an indeterminate check as an error. Do not put raw response values in a check file. This version does not execute rules or replay requests, and it is not a substitute for redacted MCP reads.
+
+### <a id="android-usb-capture"></a>Capture Android traffic over USB (headless)
+
+`run --usb` forwards a loopback port on the device to the local loopback proxy with `adb reverse`, then sets the device's global HTTP proxy to `127.0.0.1:<devicePort>`. The phone and computer do not need to share a Wi-Fi network. It only operates on Android devices connected through adb in the `device` state, requires a working local `adb`, and neither roots the device nor trusts certificates automatically.
+
+1. Connect the device and authorize USB debugging: `aiproxy-capture --data-dir DIR adb devices`. `unauthorized` means you must allow USB debugging on the phone; use `--serial SERIAL` when more than one device is ready.
+2. Prepare and trust the CA. `run --usb` changes only the transport and does not decrypt HTTPS. For decryption, run `ca init` in `DIR`, then `aiproxy-capture --data-dir DIR adb install-cert --serial SERIAL`, and confirm the install and trust on the phone (usually also under trusted credentials). A successful `install-cert` only means the certificate was pushed and Settings was opened; you still must confirm it. Trust only your own test devices.
+3. Start USB capture:
+
+   ```text
+   aiproxy-capture --data-dir DIR run --port 8888 --intercept-host api.example.test --usb --serial SERIAL
+   ```
+
+   Repeat `--intercept-host` as needed; without it, HTTPS remains tunneled. `--device-port` is optional and defaults to the proxy's actual bound port, so `--port 0` also works. With multiple devices you must pass `--serial`. The ready JSON's `usb` field contains `serial`, `devicePort`, and `proxyAddress`.
+4. On a normal stop (Ctrl+C, Unix SIGTERM, or Windows Ctrl+Break), AIProxy clears the device proxy if it still holds the value written by this run, drains the local proxy, then cleans up the `adb reverse` mapping. If it observes that the proxy or mapping was changed to another value before cleanup, it preserves the change and warns; it also rechecks the mapping immediately before removal. ADB cannot compare-and-remove atomically, so a mapping replaced by another process between the final check and removal can still be removed. Every actual removal prints this limitation to stderr, and a mapping that appears after removal is left in place with a warning. A cleanup failure exits non-zero and lists every failed step. Force-killing the process, power loss, unplugging the device, or restarting the adb server may leave the device proxy set; after reconnecting, run `aiproxy-capture --data-dir DIR adb clear-proxy --serial SERIAL` and check `adb reverse --list`.
+
+`run --usb` refuses to start when the device already has an active global HTTP proxy or the chosen device port already has a reverse mapping, so it does not overwrite existing configuration. Clear those first or choose an unmapped `--device-port`. You can also use `adb set-proxy --host HOST --port PORT` and `adb clear-proxy` separately. Only TCP traffic that honors the system global proxy is captured; apps that bypass the proxy and UDP/QUIC traffic are outside this scope.
+
+**Concurrent capture and large responses**  Use different ports and data directories to run the desktop app and CLI together. Buffered responses over 20 MiB use temporary files under `aiproxy-response-spool` in the system temp directory. Each process has its own subdirectory and counts bytes as it writes, with a 1 GiB limit across its active files. Startup cleanup removes files only from instances whose owner has exited. It leaves live instances and older files without ownership locks alone. If the quota is exceeded or the complete file cannot be reopened, the client receives HTTP 502. Try fewer concurrent large downloads.
 
 Agent Access is off by default. Enabling it allows session metadata, redacted bodies and WebSocket messages only. Raw access, proxy controls, replay and rule edits are unavailable. Run `aiproxy-capture --data-dir DIR agent-access disable` even while capturing to revoke access starting with the next call. **Local files can contain raw credentials. Your model provider receives the data you query.** Restrict directory access, clean up after testing and never upload the capture directory or private key. The desktop setup, auto-launch and approval instructions below do not apply to this mode.
 
 **Windows folder permissions:** `init` does not automatically restrict the data directory to the current user. The SQLite database, body files and CA private key inherit folder permissions by default. Check **Properties → Security** before capturing and avoid shared folders. `agent-access disable` revokes MCP access only; it does not change file permissions.
+
+This release does **not** offer Protobuf / gRPC field decoding in headless mode: `list_protobuf_descriptors` and `decode_session_protobuf` are not in the headless tool list, and in headless mode `get_session_body`, `get_session_fields`, `search_session_fields`, and `compare_sessions` with `decode: "protobuf"` return `FEATURE_NOT_AVAILABLE` before reading bodies, requesting temporary grants, or resolving the session. Without `decode`, behavior is unchanged. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md).
 
 ## What it does
 
@@ -93,7 +143,7 @@ All three options are always selectable. When reconnecting, **Custom** preserves
 
 In Settings, **Permission preset** is a dropdown that shows the current preset or **Custom**. The first **Custom** selection copies **Read-only analysis**; changing any permission switches to **Custom**; after selecting another preset, choose **Custom** again to restore the latest custom switches and request policies from this editing session. A preset only fills the local draft and still requires **Save changes**.
 
-To grant many capabilities at once, choose **Batch grant...** beside the permission groups. The confirmation lists every capability available in this release, including high-risk items such as unredacted bodies, the system proxy, certificates, and session deletion. Confirming only fills the draft; nothing takes effect until you save, and the separate high-risk confirmation still appears at that point. Capabilities reserved for later releases are never included.
+To grant many capabilities at once, expand the permission groups first, then choose **Batch grant...**. The confirmation lists every capability available in this release, including high-risk items such as unredacted bodies, the system proxy, certificates, and session deletion. Confirming only fills the draft; nothing takes effect until you save, and the separate high-risk confirmation still appears at that point. Capabilities reserved for later releases are never included.
 
 ## First-time setup and full flow
 
@@ -127,6 +177,8 @@ Expand **Advanced permissions** to:
 
 ### Resume capture queries and wait for completed sessions
 
+`search_sessions` and `get_insights` include both time boundaries. Equivalent RFC 3339 offsets refer to the same instant. For example, an upper bound of `10:00:00Z` includes `11:00:00+01:00` on the same date and excludes `10:00:00.500Z`. Relative ranges such as `since=5s` keep the fractional seconds of the query time. Use full RFC 3339 timestamps for `startedAfter` and `startedBefore`, such as `2026-12-21T11:00:00.12+01:00`. Unparseable timestamps return a parameter error.
+
 After `search_sessions`, pass its `meta.watermark` as `afterWatermark` to `wait_for_sessions` with the same filters. Matching sessions arrive in completion order. Pass the returned watermark to continue. Use `minCount` for the desired minimum and `limit` for the maximum returned per call. A timeout may return a partial batch. An empty result preserves the starting watermark.
 
 `cursorCompatibility=legacyReplay` means an older watermark was resumed from retained history. Deduplicate by `sessionId` and continue with the new watermark. If waiting reports that the database needs an upgrade, open the current AIProxy desktop app to run the migration.
@@ -134,6 +186,8 @@ After `search_sessions`, pass its `meta.watermark` as `afterWatermark` to `wait_
 ### Read large JSON on demand
 
 When the Agent already knows the target field, use `get_session_body` with `jsonPaths` (for example `$.preferences.local_premade_wizard_config_rc`) instead of paging the full body. JSON extraction is streamed: one body may be scanned up to 64 MiB and a batch field request has a 256 MiB scan budget, while only the requested fields are returned.
+
+Permission and response-budget rules for the same tools: every `get_session_body`/`get_session_fields` read mode requires **Read sessions** and **Read bodies** (`readSessions` + `readBodies`), while raw/base64 reads additionally require **Read raw bodies** (`readRawBodies`); temporary Ask grants still apply. `get_websocket_messages` requires only **Read WebSocket** (`readWebSocket`). All three stop at the configured `maxResponseBytes`: WS items may carry `payloadTruncated=true`, `payloadTruncatedReason="responseBudget"` and `payloadReturnedBytes`, plus `redactionDegraded=true` when the truncated prefix cannot go through structured key-based redaction — its incomplete tail is masked with `[REDACTION_TAIL_MASKED]` (with `meta.truncated=true` and a `nextCursor` for the next message); `get_session_fields` may return `data.hasMore=true` with `data.nextSessionIndex` to resume the remaining session ids, and field-only limits use `omittedByResultLimit`. If not even one minimal item fits, the call returns `RESULT_TOO_LARGE`.
 
 - When only the key name is known, pass `findKeys` with 1-5 case-sensitive names. Results list every visible match as `jsonPath` plus `valueType`, up to 20 entries; sensitive fields and subtrees are excluded and overflow sets `resultLimit=true`.
 - To read both sides at once, use `part="both"` with `requestJsonPaths` and `responseJsonPaths` (up to 20 each). Each side returns fields or a structured error independently. `findKeys` and `part="both"` are read-only and redacted by default, and cannot be combined with `jsonPaths`, text search, pagination, forms, or raw/base64/metadata.
@@ -150,6 +204,17 @@ Use `search_session_fields` to find completed sessions by a request or response 
 - Use `target={"key":"hide_user_name"}` to discover concrete paths for a known key. Use `target={"jsonPath":"$.data[*].hide_user_name"}` to restrict the search to a known structure.
 - Use `condition={"operator":"exists"}` for visible fields or `condition={"operator":"equals","value":0}` for numeric zero. Pass a string to match `"0"`. The tool requires `readSessions` and `readBodies` and skips sensitive fields and redacted values.
 - Each page scans up to 100 candidates and 256 MiB of decoded content, with a 64 MiB per-body limit. If `scan.hasMore=true`, pass `meta.nextCursor` with the same search even when the current page is empty. The original time range and completion watermark stay fixed. Start a fresh search to see later completions.
+
+## Read Protobuf / gRPC fields
+
+Completed, stored Protobuf / gRPC / gRPC-Web sessions can expose decoded fields to MCP after their type is confirmed in the desktop Inspector. In-flight gRPC / gRPC-Web sessions only offer a desktop-local, bounded in-memory live timeline and unconfirmed previews; they are not exposed through MCP and are never field evidence. For the full flow, type confirmation, status interpretation, and limits, see the [Protobuf / gRPC decoding guide](./protobuf-grpc.md).
+
+- `list_protobuf_descriptors` lists descriptor summaries and confirmed session-binding summaries only; it never returns raw descriptor bytes or automatic decoded results for unconfirmed types. File/package names and RPC method summaries have independent continuation offsets, and the final response is trimmed to `maxResponseBytes`; follow the returned `next*Offset` and inspect `*Truncated` / `*Omitted`.
+- `decode_session_protobuf` takes `{ sessionId, part, descriptorSetId?, messageType?, redactionMode? }` and returns fields only for an exact confirmed binding of the current session and direction whose descriptor SHA-256 matches. Unconfirmed bindings, arguments that disagree with the binding, or an unbound raw Protobuf message return `resolution: "unconfirmedType"` with a candidate summary (no decoded values), asking the user to confirm in the desktop app. Results carry `bodyAvailability`, `bodyCoverage`, and `termination`; `bodyUnavailable` (for example a body dropped by the capture budget) is never disguised as a complete zero-frame result.
+- Existing tools `get_session_body`, `get_session_fields`, `search_session_fields`, and `compare_sessions` accept an optional `decode: "protobuf"`; omitting it preserves the old behavior exactly. `get_session_body` returns the fixed `frames[]` structure (array indexes equal protocol frame `index`, with trailer and failed-frame placeholders); `get_session_fields` / `search_session_fields` accept a single `part` only and return `PROTOBUF_TYPE_UNCONFIRMED` when the type is unconfirmed; `compare_sessions` requires `includeBody=true` and a single `bodyPart`. See the compatibility matrix under [Using MCP](./protobuf-grpc.md#7-using-mcp).
+- `list_protobuf_descriptors` requires only **Read sessions** (`readSessions`); the other Protobuf decoding tools reuse **Read sessions** + **Read bodies** (`readSessions` + `readBodies`, with the temporary-grant approval flow). `raw` mode (real field values, Base64 `bytes`, real map keys) additionally requires **Read raw bodies** (`readRawBodies`). Default `redacted-text` applies type-aware projection before diffing, JSONPath, search matching, and redaction records: `bytes` / `Any` keep only type and length, dynamic map keys are masked, and strings and status messages are redacted; `metadata` mode contains no decoded values, Hex, `grpc-message` text, or `grpc-status-details-bin`.
+- Only stored, completed sessions are processed; unfinished ones return `SESSION_NOT_COMPLETED` without reading partial bodies. A session with HTTP status `0` whose terminal failure was committed can be read. Older databases without the descriptor/binding tables return `SCHEMA_INCOMPATIBLE`; open the new desktop app once to migrate.
+- Field-search cursors bind the descriptor snapshot and session binding version; importing/deleting descriptors or changing bindings mid-pagination returns `CURSOR_STALE` — start a new search. Default output contains neither plaintext nor Base64 forms of synthetic sensitive values, nor their map-key form.
 
 ## Control permissions
 
@@ -286,7 +351,7 @@ This release supports:
 
 Ask the Agent to use `create_session_patch` when a capture contains the target fields. A single-field rewrite is just one `jsonOps` element; one call may submit 1-30 `set` operations. The tool requires **Read sessions**, **Read bodies** (`readBodies`), and **Manage automation** (`manageAutomation`). It previews by default. To create a rule, specify `mode=create` and provide an `idempotencyKey` to reuse on retries. The default lifetime is 10 minutes.
 
-Each target must already exist and be visible: a scalar can only receive a JSON scalar, and an existing array can only be cleared to `[]`. Duplicate paths, parent/child overlap, sensitive targets, and original or replacement values matching redaction rules are rejected. The matching scope comes from the captured request and includes its host, port, path, HTTP method, and any inferred routing parameter. The tool returns choices when a field or the scope is ambiguous. When current matching traffic uses HTTP/2, the tool reports that body rewriting would be skipped and shows both the saved and running settings. If needed, turn off HTTP/2 for the workspace, restart capture, and retry creation.
+Each target must already exist and be visible: a scalar can only receive a JSON scalar, and an existing array can only be cleared to `[]`. Duplicate paths, parent/child overlap, sensitive targets, and original or replacement values matching redaction rules are rejected. The matching scope comes from the captured request and includes its host, port, path, HTTP method, and any inferred routing parameter. The tool returns choices when a field or the scope is ambiguous. Response body field rewriting works for both HTTP/2 and HTTP/1.1 traffic; the preflight still reports the workspace saved HTTP/2 setting, the running value, and the observed protocol.
 
 `active` means the rule is loaded. Ask the Agent to call `wait_for_session_patch` with the returned `changeId`, then reopen the relevant screen in the real client. The tool requires Read sessions, Read bodies, and Manage automation. It checks the rule trace and every saved expectation within 30 seconds and reports verified, skipped, mismatch, insufficient evidence, timeout, or expiry. With session evidence, `assertions[]` contains each field’s path, redacted expected and actual values, `valueAvailable`, and `passed`. It is empty on timeout or expiry. Read the evidence record with `get_automation_change`. Pass the returned `watermark` to check a later request.
 
@@ -328,6 +393,10 @@ Open **Rules → Agent Experiments** to review recent change sets, resource chan
 `clear_agent_automation` removes only Agent-owned resources from the current installation. It never deletes or restores user resources and does not replace a resource-level rollback for a specific change. It directly deletes the resources and metadata, terminates their complete change history, and never rolls back the latest change into an older Agent version. If a target resource remains after runtime publication, it returns `CLEANUP_INCOMPLETE` instead of reporting success. Rollback checks the resource versions and dependencies recorded by that change; unrelated later changes should not block it, while a changed target or dependency returns `ROLLBACK_CONFLICT`. `runtimeGeneration` identifies the runtime snapshot associated with evidence; never apply old evidence to a newer resource version.
 
 ## Client states and management
+
+When any client is in the **Update needed** state, the **Connect an Agent client** card shows **Update all (N)** in its top-right corner. Confirming updates the clients' MCP configurations and installs or updates the managed Skill one by one: existing config files are backed up first, custom Skills are not overwritten, and permission settings stay unchanged. Each client's result is listed afterwards; if a custom Skill was skipped, reconnect that client separately and confirm the overwrite as prompted.
+
+When any client has an installed config or Skill, the same card shows **Disconnect all (N)**. Confirming removes each aiproxy MCP entry and deletes the AIProxy-managed Skill one by one: existing config files are backed up first, custom Skills are preserved, and other permission settings stay unchanged. Each client's result is listed afterwards.
 
 Each client uses one of three states:
 
@@ -376,7 +445,7 @@ After connecting, describe the debugging goal directly, for example:
 - "Create three mutually exclusive Map Local responses for `/api/items` that return normal data, empty data, and a business error. Verify status codes and JSON fields through the controlled proxy, and report the evidence level and limitations."
 - "Turn the previous Rewrite experiment into a persistent rule, verify it, then roll it back and confirm that Rules → Agent Experiments has no residual resources."
 
-If the Agent says it cannot see response bodies, confirm that you connected with **Read-only analysis (default)**, or set **Read bodies** to **Always allow** under **Read permissions** and save. With **Ask**, the Agent requests approval for the specific session.
+If the Agent says it cannot see response bodies, confirm that you connected with **Read-only analysis (default)**, or set **Read bodies** to **Always allow** under **Permission settings** and save. With **Ask**, the Agent requests approval for the specific session.
 
 ## Common error codes
 
@@ -393,7 +462,15 @@ If the Agent says it cannot see response bodies, confirm that you connected with
 | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` / `APPROVAL_CANCELLED` | The user denied the action, the 30-second approval window expired, or the grant was revoked. Do not retry in a loop; let the user decide again. |
 | `CONTROL_UNAVAILABLE` | When capture is running, AIProxy automatically restores a missing local control endpoint or descriptor. Check `get_app_status` again after a few seconds. If control stays unavailable, check the desktop log and that the desktop and MCP versions match. Open AIProxy if it is closed. |
 | `AUDIT_UNAVAILABLE` | The audit log is not writable, so the sensitive action was rejected. Fix data-directory permissions; do not retry in a loop. |
-| `FEATURE_NOT_AVAILABLE` | Automation plans do not support Map Remote, DNS, Script, Throttle, Breakpoint, global scope, or activation. Use the dedicated tools documented here for throttling. |
+| `FEATURE_NOT_AVAILABLE` | Automation plans do not support Map Remote, DNS, Script, Throttle, Breakpoint, global scope, or activation; use the dedicated throttling tools documented here. Headless mode also returns this error for Protobuf field decoding, including `decode: "protobuf"` on existing tools. |
+| `SESSION_NOT_COMPLETED` | The session has not completed and been stored (only pending, or its terminal record is not yet committed). Decoding is available only for completed sessions; wait for the session to finish and commit, and do not judge by summary timestamps. |
+| `PROTOBUF_TYPE_UNCONFIRMED` | With `decode: "protobuf"`, an existing tool found no exact confirmed type binding for the current session and direction, or the arguments disagree with the binding. Confirm the type in the desktop Inspector's **Protobuf** tab first; `decode_session_protobuf` returns a value-free candidate summary with `resolution: "unconfirmedType"`. |
+| `PROTOBUF_TYPE_AMBIGUOUS` / `PROTOBUF_MISSING_DESCRIPTOR` / `PROTOBUF_MISSING_TYPE` | The RPC path matched several candidates, or the descriptor set or message type is missing. Import a descriptor set with dependencies and confirm the type for the current session in the desktop app. |
+| `PROTOBUF_NOT_APPLICABLE` | The session is not Protobuf / gRPC, or the direction has no applicable termination status. Do not request Protobuf decoding for ordinary JSON or text sessions. |
+| `PROTOBUF_DESCRIPTOR_INVALID` / `PROTOBUF_DESCRIPTOR_TOO_LARGE` | The imported `.pb` / `.protoset` is not a valid FileDescriptorSet (possibly missing imports or truncated) or exceeds 4 MiB. Regenerate with `--include_imports` / `--as-file-descriptor-set`. |
+| `HTTP_LAYER_UNRESOLVED` | The complete removal of the outer HTTP `Content-Encoding` cannot be proven (multiple/merged encoding headers or legacy data). No guessing or second decompression occurs; the raw body stays readable. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md). |
+| `PROTOBUF_DECODE_LIMIT` / `PROTOBUF_DECODE_FAILED` | A per-frame/cumulative decompression, complexity, frame, or output limit was hit, or a frame failed to decode. Read the `bodyCoverage` reasons, `partial`, and failed-frame `error`; do not treat incomplete results as proof that fields are absent. |
+| `CURSOR_STALE` | Descriptor sets or session bindings changed while paginating a Protobuf field search. Start a new search from the first page. |
 | `PLAN_HASH_MISMATCH` / `SCOPE_CONFLICT` | The plan or scope changed. Re-read resources and run `validate_automation_plan` again instead of reusing stale hashes. |
 | `PLAN_HANDLE_EXPIRED` | The `planId` expired, was evicted, came from another sidecar/client, or the sidecar restarted. Re-validate with the original plan and `idempotencyKey`; an already-applied change returns `alreadyApplied=true`. |
 | `IDEMPOTENCY_CONFLICT` | The same `idempotencyKey` was used for a different plan. Inspect the returned `changeId`, then use a new key or the original plan. |
@@ -432,7 +509,11 @@ Restart or reload the client first, then run **Verify connection**. If the hands
 
 ### Q: The Agent sees status codes but no response content.
 
-Body access is probably off. Set **Read bodies** to **Always allow** under **Settings → Agent Access → Read permissions** and save, or reconnect with **Read-only analysis (default)**. With **Ask**, approve the specific session when prompted.
+Body access is probably off. Set **Read bodies** to **Always allow** under **Settings → Agent Access → Permission settings** and save, or reconnect with **Read-only analysis (default)**. With **Ask**, approve the specific session when prompted.
+
+### Q: Can the Agent read decoded Protobuf / gRPC fields?
+
+Yes, but only for **stored, completed** sessions, and the message type must first be confirmed for the current session and direction in the desktop Inspector. The Agent can call `decode_session_protobuf`, or add `decode: "protobuf"` to existing tools such as `get_session_body`. Default output is the redacted projection; `raw` mode additionally requires **Read raw bodies**. Unconfirmed bindings return no fields, only a candidate summary, and raw Protobuf is never guessed. Headless mode does not support field decoding. See the [Protobuf / gRPC decoding guide](./protobuf-grpc.md).
 
 ### Q: Why does the Skill say "Update needed"?
 

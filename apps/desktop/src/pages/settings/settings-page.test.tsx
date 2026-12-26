@@ -39,6 +39,8 @@ async function choosePermissionPreset(option: string) {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  // @ts-expect-error -- jsdom has no clipboard; undo per-test stubs.
+  delete navigator.clipboard;
 });
 
 describe("SettingsPage navigation", () => {
@@ -83,7 +85,7 @@ describe("SettingsPage navigation", () => {
 
     fireEvent.click(screen.getByText("Data redaction"));
 
-    expect(await screen.findByText("Read permissions")).toBeInTheDocument();
+    expect(await screen.findByText("Permission settings")).toBeInTheDocument();
     expect(
       await screen.findByRole("switch", { name: "Detect sensitive values by format" }),
     ).toBeInTheDocument();
@@ -214,6 +216,127 @@ describe("SettingsPage navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "More actions: Codex" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Manual setup" }));
     expect(screen.getAllByText("Copy MCP config")).toHaveLength(1);
+  });
+
+  it("batch-updates clients that need an update with one confirmation", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      clients: saved.clients.map((client, index) =>
+        index < 2
+          ? { ...client, configInstalled: true, skillInstalled: false, skillVersion: "4.3" }
+          : client,
+      ),
+    });
+    const configSpy = vi.spyOn(commands, "installAgentClientConfig");
+    const skillSpy = vi.spyOn(commands, "installAgentSkill");
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Update all (2)" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Update 2 clients?")).toBeInTheDocument();
+    expect(within(dialog).getByText(/Codex · Claude Code/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update all" }));
+
+    await waitFor(() => expect(configSpy).toHaveBeenCalledTimes(2));
+    expect(skillSpy).toHaveBeenCalledWith({ client: "codex", overwrite: false });
+    expect(skillSpy).toHaveBeenCalledWith({ client: "claude", overwrite: false });
+    expect(await screen.findByText("All clients updated")).toBeInTheDocument();
+    expect(screen.getByText("Codex: updated")).toBeInTheDocument();
+    expect(screen.getByText("Claude Code: updated")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Update all \(/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps custom Skills untouched during a batch update and reports them", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      clients: saved.clients.map((client) =>
+        client.client === "codex"
+          ? { ...client, configInstalled: true, skillInstalled: false, skillVersion: "4.3" }
+          : client,
+      ),
+    });
+    const skillSpy = vi.spyOn(commands, "installAgentSkill").mockResolvedValueOnce({
+      status: "overwriteRequired",
+      client: "codex",
+      path: "~/.codex/skills/aiproxy/SKILL.md",
+      managedExisting: false,
+    });
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Update all (1)" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", { name: "Update all" }),
+    );
+
+    expect(
+      await screen.findByText("Update finished with items needing attention"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Codex: config updated, but the custom Skill was not overwritten — reconnect and confirm the overwrite",
+      ),
+    ).toBeInTheDocument();
+    expect(skillSpy).toHaveBeenCalledWith({ client: "codex", overwrite: false });
+  });
+
+  it("batch-disconnects configured clients with one confirmation", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      clients: saved.clients.map((client, index) =>
+        index < 2 ? { ...client, configInstalled: true, skillInstalled: true } : client,
+      ),
+    });
+    const removeSpy = vi.spyOn(commands, "removeAgentClientConfig");
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Disconnect all (2)" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Disconnect 2 clients?")).toBeInTheDocument();
+    expect(within(dialog).getByText(/Codex · Claude Code/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Disconnect all" }));
+
+    await waitFor(() => expect(removeSpy).toHaveBeenCalledTimes(2));
+    expect(removeSpy).toHaveBeenCalledWith({ client: "codex", removeSkill: true });
+    expect(removeSpy).toHaveBeenCalledWith({ client: "claude", removeSkill: true });
+    expect(await screen.findByText("Selected clients disconnected")).toBeInTheDocument();
+    expect(screen.getByText("Codex: disconnected")).toBeInTheDocument();
+    expect(screen.getByText("Claude Code: disconnected")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Disconnect all \(/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps custom Skills when batch-disconnecting and reports them", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      clients: saved.clients.map((client) =>
+        client.client === "codex"
+          ? { ...client, configInstalled: true, skillInstalled: true }
+          : client,
+      ),
+    });
+    vi.spyOn(commands, "removeAgentClientConfig").mockResolvedValueOnce({
+      status: "removed",
+      client: "codex",
+      path: "~/.codex/config.toml",
+      backupPath: "~/.codex/config.toml.bak",
+      skillRemoved: false,
+      skillSkipped: true,
+      skillError: null,
+    });
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Disconnect all (1)" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", { name: "Disconnect all" }),
+    );
+
+    expect(
+      await screen.findByText("Disconnect finished with items needing attention"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Codex: config removed, custom Skill kept")).toBeInTheDocument();
   });
 
   it("writes the Codex MCP config through the default read-only flow", async () => {
@@ -353,6 +476,52 @@ describe("SettingsPage navigation", () => {
 
     expect(await screen.findByText(/Headless CLI unavailable/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy path: Headless CLI" })).toBeNull();
+  });
+
+  it("reports copy success only after the clipboard write resolves and surfaces rejections", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      captureCliPath: "/opt/AI Proxy/aiproxy-capture",
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByText("Diagnostics"));
+    const copyButton = await screen.findByRole("button", { name: "Copy path: Headless CLI" });
+    fireEvent.click(copyButton);
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByText("Copied to clipboard.")).toBeInTheDocument();
+    expect(screen.queryByText("Could not copy the configuration.")).not.toBeInTheDocument();
+
+    writeText.mockRejectedValueOnce(new Error("document not focused"));
+    fireEvent.click(copyButton);
+
+    expect(await screen.findByText("Could not copy the configuration.")).toBeInTheDocument();
+  });
+
+  it("reports a copy failure instead of success when the Clipboard API is missing", async () => {
+    const saved = await commands.getAgentAccessSettings();
+    vi.spyOn(commands, "getAgentAccessSettings").mockResolvedValue({
+      ...saved,
+      captureCliPath: "/opt/AI Proxy/aiproxy-capture",
+    });
+    // @ts-expect-error -- jsdom has no clipboard; exercise the unavailable path.
+    delete navigator.clipboard;
+    renderSettings("/settings?section=agent");
+
+    fireEvent.click(await screen.findByText("Diagnostics"));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy path: Headless CLI" }));
+
+    expect(await screen.findByText("Could not copy the configuration.")).toBeInTheDocument();
+    expect(screen.queryByText("Copied to clipboard.")).not.toBeInTheDocument();
   });
 
   it("verifies the connection and lists per-check results", async () => {
@@ -526,6 +695,7 @@ describe("SettingsPage navigation", () => {
     const updateSpy = vi.spyOn(commands, "updateAgentAccessSettings");
     renderSettings("/settings?section=agent");
 
+    fireEvent.click(await screen.findByRole("button", { name: "View permission groups" }));
     fireEvent.click(await screen.findByRole("button", { name: "Batch grant..." }));
     const confirm = screen.getByRole("dialog");
     expect(within(confirm).getByText("Enable all available capabilities?")).toBeInTheDocument();
@@ -662,8 +832,8 @@ describe("SettingsPage navigation", () => {
   it("keeps the permission card scroll container compatible with the sticky save bar", async () => {
     renderSettings("/settings?section=agent");
 
-    await screen.findByText("Read permissions");
-    const card = screen.getByText("Read permissions").closest(".MuiCard-root");
+    await screen.findByText("Permission settings");
+    const card = screen.getByText("Permission settings").closest(".MuiCard-root");
 
     expect(card).not.toBeNull();
     expect(getComputedStyle(card as Element).overflow).toBe("visible");

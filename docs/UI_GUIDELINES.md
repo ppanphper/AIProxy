@@ -393,6 +393,9 @@ Sessions Page
 - 左主栏
 - 默认按 `domain / host` 分组
 - 组节点展开后展示请求项
+- 列表底部搜索框右侧提供「组内请求排序」，默认「抓包顺序」，可选「最新优先」「耗时最长优先」「体积最大优先」。只改变同一目录下的请求顺序，保持主机、目录、当前选中项和对应详情不变。
+- 右键单条请求可「组内置顶」或「标记请求」，可分别取消。置顶图钉使用主色，标记旗帜使用警告色，两者都出现在资源图标前。置顶项在同级请求中优先，标记不改变排序。筛选隐藏的请求仍保留这些选择。
+- 无 HTTP 状态码且没有失败信息的请求持续显示等待中。两分钟后悬停图标提示仍在等待最终结果，流可能还在传输。继续显示已有详情，不将等待时间转换为 HTTP 504 或推算结束时间。
 - 每条请求项需能直接看到 `method / path / status / duration`
 - 支持键盘导航：`↑/↓` 切换会话（按树可见顺序，折叠的 host/分支不可达）、`Home/End` 跳首尾、`Esc` 取消多选
 - 支持多选：`⌘/Ctrl+点击` 切换成员、`Shift+点击` 按树可见顺序范围选择；多选行用 secondary 色与单选区分
@@ -501,7 +504,7 @@ Sessions Page
   - 媒体预览（图片）：`Copy Image`、`Save Image As...`、`Copy Image URL`、`Open in Browser`
   - 媒体预览（音频/视频）：`Save As...`、`Copy URL`、`Open in Browser`
   - 处理：`Save Response...`、`Compose`、`Repeat`
-  - 会话范围：`Export Session...`、`Clear Others`
+  - 会话范围：`Export Session...`、`Pin in Group / Unpin`、`Mark Request / Unmark Request`、`Clear Others`。临时行禁用置顶、标记与清除其他会话。目标已被替换或回收时关闭菜单。
   - Host 范围：`Focus / Unfocus Host`、`Ignore / Stop Ignoring Host`
   - 跳转：`Breakpoints...`、`Map Rules...`、`Map Local…`（携带请求的 host/method/path/url 预填 Mapping 规则）
 - 菜单动作完成后应自动关闭
@@ -518,6 +521,10 @@ Sessions Page
 - 当前选中节点：明显高亮，但不应破坏整行可读性
 
 ### 详情面板标签
+
+WebSocket 的 `Messages` 在历史查询期间和窗口不可见时也执行 10,000 条、估算载荷 64 MiB 的窗口上限。达到上限后在筛选栏上方提示有消息被省略，保留原有筛选和复制操作。
+
+连接状态尚未确认或订阅失败时显示「状态未知」。仅活跃连接允许构造、发送或重放消息，连接关闭后已打开的草稿也应禁用发送。
 
 - Request：`Query / Form / Body / Decoded / Headers / Raw`
 - Response：`Overview / Preview / Messages / Headers / Text / JSON / JSON Text / Decoded / Raw / Automation / Trailers`（按 MIME 类型与协议动态显示；`Messages` 仅 WebSocket 会话，`Trailers` 仅响应携带 HTTP trailer 时显示，`Automation` 展示规则命中记录）
@@ -549,6 +556,10 @@ Inspector Pane
 ```
 
 ## 9.2 Compose Page — `已实现`
+
+gRPC 客户端流和双向流的消息框提示可留空启动，显式输入 `{}` 会发送消息。启动后只有非空内容可点“发送消息”。一元和服务端流必须填写首条消息。
+
+gRPC 工作台按调用累计请求与响应条数。历史超过 1024 条事件或 16 MiB 消息预算时，显示已省略的消息数量，保留响应头、最终状态和最新一条消息。元数据超过 256 项时单独提示。离开工作台时取消准备中和活动的调用。
 
 ### 页面定位
 
@@ -931,6 +942,7 @@ Export Dialog
 - `cURL` 属于复制动作，应在按钮文案上明确区别于文件导出
 - 如果当前没有选中会话，应禁用“Selected Session”并说明原因
 - 导出过程中只阻塞当前对话框，不阻塞 Sessions 主工作台
+- HAR 导出在准备和分块写入时支持取消，关闭对话框执行同样的中止逻辑。提交最终文件时主按钮显示“正在保存…”，禁用取消和重复提交。
 
 ## 9.7 Certificates Page
 
@@ -946,30 +958,33 @@ Certificates Page
 │  ├─ 本机抓包卡片（ComputerRounded 图标 + 一句说明 + 证书状态 Chip + 选中勾）
 │  └─ 手机抓包卡片（PhoneIphoneRounded 图标 + 一句说明 + 选中勾）
 ├─ 本机抓包面板（默认）
-│  ├─ Certificate Status Card
-│  │  ├─ Root Certificate Presence
-│  │  ├─ Trust Status
-│  │  ├─ Fingerprint
-│  │  └─ Generate / Install / Refresh Actions
+│  ├─ Step 1 Certificate Status Card
+│  │  ├─ 进度概览三格（生成证书 / 信任证书 / 就绪）
+│  │  ├─ 平台 / 指纹（可复制） / 证书路径（可复制）
+│  │  └─ Generate / Install / Refresh / Remove Actions
 │  ├─ RemoveFeedbackAlert
 │  ├─ MobileCaptureCallout（证书已信任后出现，点击切到手机抓包）
-│  ├─ Installation Guide Section
+│  ├─ Step 2 Install & Trust Guide
 │  │  ├─ Windows Steps
 │  │  ├─ macOS Steps
-│  │  └─ Linux Steps
+│  │  └─ Linux Steps（其他平台可展开）
+│  ├─ DiagnosticsCard（按需运行）
 │  └─ Risk / FAQ Section
 └─ 手机抓包面板（`?tab=mobile`）
-   ├─ Mobile Setup Card
-   │  ├─ Network Information (Local IP / Proxy Port / Wi-Fi Proxy Address)
-   │  ├─ QR Code (编码证书下载 URL)
-   │  ├─ Certificate Download URL (可复制)
-   │  ├─ iOS / Android / HarmonyOS Quick Actions
-   │  └─ iOS / Android / HarmonyOS Setup Guide
-   └─ Mobile Traffic Check
+   ├─ Step 1 连接代理（Wi-Fi 代理地址突出展示 + 复制；本机 IP / 端口）
+   ├─ Step 2 安装根证书（二维码 + 证书下载地址复制）
+   ├─ Step 3 按设备完成配置（单一平台 Tabs）
+   │  ├─ iOS / Android / HarmonyOS Quick Actions（嵌入式，不嵌套卡片）
+   │  └─ 当前平台手动配置步骤
+   └─ Step 4 验证抓包链路（Mobile Traffic Check）
 ```
 
 ### 交互要点
 
+- 手机抓包使用四步主线：连接代理 → 安装根证书 → 按设备完成配置 → 验证抓包链路；桌面端两列按 1/2、3/4 排列，窄屏按编号纵向堆叠。
+- 本机抓包使用两步主线：Step 1 证书状态与操作 → Step 2 安装与信任指南；诊断作为按需辅助区放在指南之后，风险说明收尾。
+- 本机状态卡用三格进度概览替代纵向表单：下一步操作（生成 / 安装证书）为主按钮，重新生成为次按钮，证书被信任时禁用重新生成；指纹与证书路径提供复制操作。
+- 三个平台的快捷操作与手动步骤合并为单一平台工作区，只展示当前选中的平台，避免三张同权重卡片纵向堆叠。
 - 手机抓包是一级场景：证书页顶部固定展示两个大号选择卡片，直接选择「本机抓包」或「手机抓包」，不复用低对比度的小号文字标签页。
 - 卡片整卡可点，包含图标、标题与一句说明（本机：浏览器与桌面应用；手机：真机与模拟器 · 扫码 / USB）；选中态同时使用 `primary.main` 描边、浅色底与勾选图标，悬停与键盘焦点可见，不以颜色作为唯一区分。
 - 本机卡片显示证书状态 Chip：检查中 / 已就绪 / 待信任 / 未生成。
@@ -1040,8 +1055,8 @@ Settings Page
 当前实现说明：
 
 - 当前桌面端已落地 `Proxy Presets`、`Upstream Proxy`、`SSL Proxying`、`Agent Access`、`AI Model`、`Software Updates`、`About`、`Language & Region` 与 `Appearance` 等设置区块（单一滚动页面，已启用左侧二级目录与设置搜索；字体等外观偏好并入 `Appearance` 区块）
-- Agent Access 顶部使用紧凑状态头：只展示启用开关、单行服务状态与版本；sidecar / 无界面抓包 CLI / 数据目录 / 配置 / 审计路径全部收进默认折叠的“诊断信息”。无界面抓包 CLI 路径附带终端 `--help` 与独立 `--data-dir` 提示；同目录缺失时显示不可用且不提供复制。关闭状态只保留一条短 warning，不再用大块 info Alert 解释正常状态。
-- 客户端连接排在权限之前，并使用纵向紧凑列表而非三列大卡片。每行只保留一个主操作（连接 / 更新连接 / 重新连接），次级操作收进更多菜单：仅写配置、仅安装 Skill、手动配置、断开连接。配置片段、Skill 路径与版本仅在手动配置展开后出现。Cursor 目标固定展示为 `~/.cursor/mcp.json`；Google Antigravity 展示 `~/.gemini/config/mcp_config.json`；DeepSeek Harness 展示 `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）并标明追加 AIProxy 管理的 insert 段。
+- Agent Access 按三步主线组织：Step 1 启用接入与当前权限摘要、Step 2 连接 Agent 客户端、Step 3 权限设置；状态卡顶部只展示启用状态、单行服务状态与版本 chip，sidecar / 无界面抓包 CLI / 数据目录 / 配置 / 审计路径全部收进默认折叠的“诊断信息”。无界面抓包 CLI 路径附带终端 `--help` 与独立 `--data-dir` 提示；同目录缺失时显示不可用且不提供复制。关闭状态只保留一条短 warning，不再用大块 info Alert 解释正常状态。
+- 首屏的当前权限摘要使用三张卡片分别展示可读取、可控制和临时授权，并在标题旁显示当前预设 chip；无控制权限且无控制类临时授权时隐藏“立即收回控制”入口。客户端连接排在权限之前，并使用纵向紧凑列表而非三列大卡片。存在处于 `需更新` 状态的客户端时，客户端卡片头部提供“一键更新 (N)”主按钮；存在已配置或已安装 Skill 的客户端时提供“一键断开 (N)”危险次级按钮。两者都经一次批量确认，保留原权限；一键更新先备份已有配置、不覆盖自定义 Skill；一键断开移除 aiproxy 配置并删除受管 Skill、先备份配置且保留自定义 Skill；完成后逐项展示结果。每行只保留一个主操作（连接 / 更新连接 / 重新连接），次级操作收进更多菜单：仅写配置、仅安装 Skill、手动配置、断开连接。配置片段、Skill 路径与版本仅在手动配置展开后出现。Cursor 目标固定展示为 `~/.cursor/mcp.json`；Google Antigravity 展示 `~/.gemini/config/mcp_config.json`；DeepSeek Harness 展示 `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）并标明追加 AIProxy 管理的 insert 段。
 - 连接主操作始终先打开权限预设对话框，始终提供三项：只读分析（默认值）、完全控制、自定义；新配置默认选中“只读分析”。首次选择“自定义”复制只读分析；重新连接选择“自定义”保留当前保存的权限与请求授权策略。对话框展示目标路径、备份说明、将授予的权限摘要与数据流向提示。预设只填写完整权限草稿，保存后才生效；只有与预设精确匹配时才显示预设名，否则显示“自定义”。确认后先保存权限，再写配置与 Skill。连接后若 Body 仍关闭，客户端列表顶部常驻 warning，明确“Agent 无法分析响应体”。
 - 连接主流程同时完成写 MCP 配置与安装 Skill，并明确处理部分成功：配置已写入但 Skill 失败 / 被跳过时必须提示“配置已生效、Skill 未完成”，不能吞掉结果。覆盖已有配置仍必须显示目标路径、二次确认并先备份。连接成功文案只声明“配置已写入，重启或重新加载客户端后生效”，不得声称已连接。
 - 状态词统一为 `已配置` / `需更新` / `未配置`，检测依据是 aiproxy 条目与受管 Skill 是否就绪，而不是客户端配置文件是否存在。Codex、Claude Code、Cursor、Google Antigravity、DeepSeek Harness 均使用用户级全局配置，使用同一套连接状态检测。DeepSeek Harness 的 MCP 配置是由注释标记包围的 YAML `insert` 段，检测、更新和断开都只操作该受管段，不破坏其他 patch；未带标记的同名 aiproxy 条目视为冲突并拒绝覆盖。桌面端启动时自动升级带管理标记的 Skill，正常应用升级不应要求用户先打开设置；自定义 Skill、缺失文件和高于内置版本的安装不自动改写。
@@ -1051,7 +1066,7 @@ Settings Page
 - 权限信息必须渐进披露：首屏只展示“当前生效能力摘要”和“查看权限分组”；完整权限矩阵默认折叠。摘要只读取已保存权限，存在草稿时必须明确标注“未保存更改尚未生效”；接入开关关闭时不得列出可读取或可控制能力，必须直接说明 Agent 当前不能读取或控制流量。未脱敏 Body、脱敏策略与查询上限嵌套在默认折叠的“高级权限”中；高风险权限（`readRawBodies`）使用 warning 色选择器与风险说明，`readBodies` 关闭时 raw 只能为禁止。
 - 设置页的权限预设使用下拉框，不使用一排互斥按钮：始终提供只读分析（默认值）、完全控制、自定义三个选项，避免长文案挤压和选中态不清。预设行采用标准双栏设置布局，说明在左、下拉框在右，窄屏纵向堆叠；禁止把下拉框嵌入说明文字行内。首次选择“自定义”复制只读分析；手动修改权限后自动显示“自定义”；三个选项始终可选，不得以灰色禁用项呈现；选择其他预设后可再选“自定义”恢复本次编辑中最近一次自定义的权限开关与请求授权策略。预设只填写本地草稿，必须点击保存才生效。
 - 可请求临时授权的能力统一使用 `禁止 / 请求时询问 / 始终允许` 三态选择器。例外是 `readSessions`：它没有独立 grant 消费链路，只提供 `禁止 / 始终允许`，不得展示无法执行的 `请求时询问`。`请求时询问` 表示静态权限关闭时可在具体动作上请求限时授权；`始终允许` 才能静默执行。不得同时暴露“永久开关”和“可请求开关”两套独立矩阵，也不得出现“关闭但仍可弹卡”的矛盾状态。高风险能力默认 `禁止`；从 `禁止` 改为 `请求时询问` 或 `始终允许` 都必须经过高风险二次确认。
-- 展开权限矩阵后按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组标题展示风险标签和“已启用/可用总数”。“完全控制”预设只选择本版可用能力，确认后仅写入草稿；需要快速授权大量能力时仍提供“批量授权…”入口，确认框展示完整能力清单，保存时两种入口都必须经过高风险二次确认。`manageUserAutomation` 使用 error 色；`manageProxiedVerification` 使用 warning 色并说明会通过本地代理发出真实请求。
+- 展开权限矩阵后按读取数据、控制桌面、危险操作、修改请求、Agent 自动化分组；每组标题展示风险标签和“已启用/可用总数”。“完全控制”预设只选择本版可用能力，确认后仅写入草稿；需要快速授权大量能力时，在展开后的权限矩阵内提供“批量授权…”入口，确认框展示完整能力清单，保存时两种入口都必须经过高风险二次确认。`manageUserAutomation` 使用 error 色；`manageProxiedVerification` 使用 warning 色并说明会通过本地代理发出真实请求。
 - 预留能力 `exportSnapshots`、`manageScripts`、`manageCrossHostMappings`、`manageGlobalAutomation` 不渲染开关，也不进入设置搜索。不要用不可操作的开关或“最接近模式”暗示这些能力已生效。
 - 自动化边界按依赖展示：Map Local 批准根目录（最多 10 个、失效路径 warning、系统文件夹选择器、移除操作）只在 `manageAutomation` 开启时出现；代理验证精确 origin 白名单只在 `manageProxiedVerification` 开启时出现。代理验证未同时开启 `manageAutomation` 时必须显示依赖 warning。白名单不允许通配 host。
 - 自动化分区说明明确计划支持 Rewrite / Map Local，以及验证、删除和生命周期边界。控制桌面分区单独显示 `manageThrottling`，说明它影响真实代理流量，提供弱网预设切换和临时接口模拟，默认禁止并遵循高风险授权确认。

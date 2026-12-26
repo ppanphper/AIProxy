@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
+use tauri::Manager;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,25 +218,235 @@ fn validate_export_basename(name: &str) -> Result<&str, String> {
 }
 
 #[tauri::command]
-pub fn save_text_file(input: SaveTextFileInput, app: tauri::AppHandle) -> Result<String, String> {
-    let safe_name = validate_export_basename(&input.file_name)?;
-    let downloads_dir = dirs::download_dir()
-        .ok_or_else(|| "Unable to locate the Downloads directory.".to_string())?;
-    let target_path = next_available_export_path(&downloads_dir, safe_name);
+pub async fn save_text_file(
+    input: SaveTextFileInput,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    // P1-3: exports (HAR dumps, session JSON, media text) can be large and the
+    // opener call spawns OS shell work (`explorer`/`open`/zbus on Linux). Keep
+    // both on the blocking pool so the IPC path never performs file I/O.
+    run_blocking_command("save_text_file", move || {
+        let safe_name = validate_export_basename(&input.file_name)?;
+        let downloads_dir = dirs::download_dir()
+            .ok_or_else(|| "Unable to locate the Downloads directory.".to_string())?;
+        let target_path =
+            write_export_text_file(&downloads_dir, safe_name, input.content.as_bytes())?;
 
-    // No-follow write, same as `save_media_file`: `next_available_export_path`
-    // treats a dangling symlink as a free name (`exists()` follows links), so a
-    // plain `fs::write` here could land the bytes on whatever the planted link
-    // points at instead of creating a regular file in Downloads.
-    overwrite_regular_file(&target_path, input.content.as_bytes())?;
+        if input.reveal_in_folder.unwrap_or(false) {
+            app.opener()
+                .reveal_item_in_dir(&target_path)
+                .map_err(|error| format!("reveal exported file: {error}"))?;
+        }
 
-    if input.reveal_in_folder.unwrap_or(false) {
-        app.opener()
-            .reveal_item_in_dir(&target_path)
-            .map_err(|error| format!("reveal exported file: {error}"))?;
+        Ok(target_path.display().to_string())
+    })
+    .await
+}
+
+/// Write `content` to a fresh, collision-free file in `downloads_dir`.
+///
+/// No-follow write, same as `save_media_file`: `next_available_export_path`
+/// treats a dangling symlink as a free name (`exists()` follows links), so a
+/// plain `fs::write` here could land the bytes on whatever the planted link
+/// points at instead of creating a regular file in Downloads.
+fn write_export_text_file(
+    downloads_dir: &Path,
+    safe_name: &str,
+    content: &[u8],
+) -> Result<PathBuf, String> {
+    let target_path = next_available_export_path(downloads_dir, safe_name);
+    overwrite_regular_file(&target_path, content)?;
+    Ok(target_path)
+}
+
+// Keep uncommitted data out of the final path. A webview owns its resources;
+// cancelling, failing or dropping the webview releases the staging file.
+struct HarExport {
+    path: PathBuf,
+    file_name: String,
+    file: Mutex<Option<std::fs::File>>,
+}
+
+impl tauri::Resource for HarExport {}
+
+const MAX_HAR_CHUNK_BYTES: usize = 1024 * 1024;
+
+impl HarExport {
+    fn begin(directory: &Path, file_name: &str) -> Result<Self, String> {
+        let name = validate_export_basename(file_name)?;
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !is_har_extension(Path::new(name))
+            || name.contains(':')
+            || WINDOWS_RESERVED_STEMS.contains(&stem.as_str())
+        {
+            return Err(err_invalid_har());
+        }
+        let path = directory.join(format!(".aiproxy-{}.part", uuid::Uuid::new_v4()));
+        let file = Self::create_private_file(&path)
+            .map_err(|error| app_error(ERR_INTERNAL, format!("Create HAR export: {error}")))?;
+        Ok(Self {
+            path,
+            file_name: name.into(),
+            file: Mutex::new(Some(file)),
+        })
     }
 
-    Ok(target_path.display().to_string())
+    fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+
+    fn append(&self, chunk: &str) -> Result<(), String> {
+        let mut guard = self
+            .file
+            .lock()
+            .map_err(|_| app_error(ERR_INTERNAL, "HAR export lock poisoned"))?;
+        if chunk.len() > MAX_HAR_CHUNK_BYTES {
+            guard.take();
+            return Err(app_error(ERR_INVALID_INPUT, "HAR chunk exceeds 1 MiB"));
+        }
+        let file = guard
+            .as_mut()
+            .ok_or_else(|| app_error(ERR_INVALID_INPUT, "HAR export is closed"))?;
+        if let Err(error) = file.write_all(chunk.as_bytes()) {
+            guard.take();
+            return Err(app_error(ERR_INTERNAL, format!("Write HAR chunk: {error}")));
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<PathBuf, String> {
+        self.publish(|source, target| std::fs::hard_link(source, target))
+    }
+
+    fn publish(
+        &self,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<PathBuf, String> {
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| app_error(ERR_INTERNAL, "HAR export lock poisoned"))?
+            .take()
+            .ok_or_else(|| app_error(ERR_INVALID_INPUT, "HAR export is closed"))?;
+        file.sync_all()
+            .map_err(|error| app_error(ERR_INTERNAL, format!("Flush HAR export: {error}")))?;
+        let directory = self
+            .path
+            .parent()
+            .ok_or_else(|| app_error(ERR_INTERNAL, "Missing HAR directory"))?;
+        let target = next_available_export_path(directory, &self.file_name);
+        // Both publication paths fail if another writer wins the name race.
+        if let Err(link_error) = link(&self.path, &target) {
+            if link_error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(app_error(ERR_INTERNAL, "HAR destination already exists"));
+            }
+            // Removable drives and network shares may not support hard links.
+            // Read from the open staging handle, never a reopened external path.
+            use std::io::Seek;
+            tracing::debug!(event = "har_export_copy_fallback", %link_error,
+                "Publishing HAR with an exclusive copy");
+            file.rewind()
+                .map_err(|error| app_error(ERR_INTERNAL, format!("Rewind HAR export: {error}")))?;
+            let mut destination = Self::create_private_file(&target).map_err(|error| {
+                app_error(ERR_INTERNAL, format!("Create HAR destination: {error}"))
+            })?;
+            let copied =
+                std::io::copy(&mut file, &mut destination).and_then(|_| destination.sync_all());
+            if let Err(error) = copied {
+                drop(destination);
+                if let Err(cleanup) = std::fs::remove_file(&target) {
+                    tracing::error!(event = "har_partial_cleanup_failed", %cleanup,
+                        "Cannot remove incomplete HAR destination");
+                }
+                return Err(app_error(ERR_INTERNAL, format!("Copy HAR export: {error}")));
+            }
+        }
+        Ok(target)
+    }
+}
+
+impl Drop for HarExport {
+    fn drop(&mut self) {
+        self.file
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(event = "har_staging_cleanup_failed", %error, "Cannot remove HAR staging file");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum HarExportInput {
+    Begin {
+        file_name: String,
+    },
+    Append {
+        id: tauri::ResourceId,
+        chunk: String,
+    },
+    Finish {
+        id: tauri::ResourceId,
+    },
+    Cancel {
+        id: tauri::ResourceId,
+    },
+}
+
+#[tauri::command]
+pub async fn write_har_export(
+    input: HarExportInput,
+    webview: tauri::Webview,
+) -> Result<Option<tauri::ResourceId>, String> {
+    run_blocking_command("write_har_export", move || {
+        let invalid_id = |_| app_error(ERR_INVALID_INPUT, "Unknown HAR export");
+        match input {
+            HarExportInput::Begin { file_name } => {
+                let directory = dirs::download_dir()
+                    .ok_or_else(|| app_error(ERR_INTERNAL, "Unable to locate Downloads"))?;
+                let writer = HarExport::begin(&directory, &file_name)?;
+                return Ok(Some(webview.resources_table().add(writer)));
+            }
+            HarExportInput::Append { id, chunk } => {
+                let writer = webview.resources_table().get::<HarExport>(id).map_err(invalid_id)?;
+                writer.append(&chunk)?;
+            }
+            HarExportInput::Finish { id } => {
+                let writer = webview.resources_table().take::<HarExport>(id).map_err(invalid_id)?;
+                let target = writer.finish()?;
+                drop(writer);
+                if let Err(error) = webview.app_handle().opener().reveal_item_in_dir(&target) {
+                    tracing::warn!(event = "har_export_reveal_failed", %error, "HAR saved but reveal failed");
+                }
+            }
+            HarExportInput::Cancel { id } => {
+                let writer = webview.resources_table().take::<HarExport>(id).map_err(invalid_id)?;
+                drop(writer);
+            }
+        }
+        Ok(None)
+    })
+    .await
 }
 
 /// Upper bound on a HAR import. HAR archives can be large, but capping
@@ -582,7 +793,13 @@ fn overwrite_regular_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn save_media_file(input: SaveMediaFileInput) -> Result<String, String> {
+pub async fn save_media_file(input: SaveMediaFileInput) -> Result<String, String> {
+    // P1-3: base64 decoding is proportional to the media size and the write
+    // hits the user's disk; both belong on the blocking pool.
+    run_blocking_command("save_media_file", move || save_media_file_blocking(input)).await
+}
+
+fn save_media_file_blocking(input: SaveMediaFileInput) -> Result<String, String> {
     let bytes = decode_base64(&input.base64_content)?;
     let path = Path::new(&input.path);
     reject_unsafe_write_path(path)?;
@@ -1398,6 +1615,86 @@ mod tests {
     use super::{validate_export_basename, *};
 
     #[test]
+    fn har_export_rejects_invalid_targets_before_creating_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["../outside.har", "bad.txt", "NUL.har", "name:alternate.har"] {
+            assert!(HarExport::begin(dir.path(), name).is_err());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn har_export_publishes_all_chunks_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("sample.har");
+        std::fs::write(&original, "old").unwrap();
+        let writer = HarExport::begin(dir.path(), "sample.har").unwrap();
+
+        writer.append("{").unwrap();
+        writer.append("}").unwrap();
+        let target = writer.finish().unwrap();
+        drop(writer);
+
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn har_export_can_publish_without_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = HarExport::begin(dir.path(), "export.har").unwrap();
+        writer.append("complete").unwrap();
+
+        let target = writer
+            .publish(|_, _| Err(std::io::ErrorKind::Unsupported.into()))
+            .unwrap();
+        drop(writer);
+
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "complete");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn har_copy_fallback_cannot_overwrite_a_racing_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = HarExport::begin(dir.path(), "export.har").unwrap();
+        writer.append("new").unwrap();
+
+        let result = writer.publish(|_, path| {
+            std::fs::write(path, "existing").unwrap();
+            Err(std::io::ErrorKind::Unsupported.into())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("export.har")).unwrap(),
+            "existing"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_har_export_removes_all_staging_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = HarExport::begin(dir.path(), "sample.har").unwrap();
+        writer.append("partial").unwrap();
+
+        drop(writer);
+
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn oversized_har_chunk_prevents_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = HarExport::begin(dir.path(), "sample.har").unwrap();
+
+        assert!(writer.append(&"x".repeat(MAX_HAR_CHUNK_BYTES + 1)).is_err());
+        assert!(writer.finish().is_err());
+        assert!(!dir.path().join("sample.har").exists());
+    }
+
+    #[test]
     fn accepts_plain_basename() {
         assert_eq!(
             validate_export_basename("export.har").unwrap(),
@@ -2010,17 +2307,17 @@ mod tests {
         };
         let path = dir.join("media.bin");
 
-        save_media_file(SaveMediaFileInput {
+        tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
             base64_content: "AQID".to_string(), // 01 02 03
             path: path.display().to_string(),
-        })
+        }))
         .expect("first save creates the file");
         assert_eq!(std::fs::read(&path).expect("read"), vec![1, 2, 3]);
 
-        save_media_file(SaveMediaFileInput {
+        tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
             base64_content: "WA==".to_string(), // X
             path: path.display().to_string(),
-        })
+        }))
         .expect("second save replaces the file");
         assert_eq!(
             std::fs::read(&path).expect("read"),
@@ -2035,10 +2332,10 @@ mod tests {
     fn save_media_file_still_rejects_paths_outside_allowed_roots() {
         let outside =
             std::env::temp_dir().join(format!("aiproxy-media-out-{}.bin", std::process::id()));
-        let err = save_media_file(SaveMediaFileInput {
+        let err = tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
             base64_content: "WA==".to_string(),
             path: outside.display().to_string(),
-        })
+        }))
         .unwrap_err();
 
         assert!(err.contains("must be inside Downloads"), "got: {err}");
@@ -2064,10 +2361,10 @@ mod tests {
         let link = dir.join("victim.txt");
         symlink(&outside, &link).expect("symlink");
 
-        let err = save_media_file(SaveMediaFileInput {
+        let err = tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
             base64_content: "WA==".to_string(),
             path: link.display().to_string(),
-        })
+        }))
         .unwrap_err();
 
         assert!(
@@ -2103,5 +2400,56 @@ mod tests {
             !dangling_target.exists(),
             "nothing may be created through the dangling link"
         );
+    }
+
+    // ── save_text_file (P1-3 async export path) ─────────────────────────
+
+    #[test]
+    fn write_export_text_file_creates_a_fresh_file_and_keeps_existing_exports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let first = write_export_text_file(dir.path(), "export.json", b"{\"first\":true}")
+            .expect("first export");
+        assert_eq!(first, dir.path().join("export.json"));
+        assert_eq!(
+            std::fs::read(&first).expect("read first export"),
+            b"{\"first\":true}"
+        );
+
+        // Repeated exports never overwrite a previous save: the next free
+        // numeric suffix is chosen just like the pre-async implementation.
+        let second = write_export_text_file(dir.path(), "export.json", b"{\"second\":true}")
+            .expect("second export");
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::read(&first).expect("read first export"),
+            b"{\"first\":true}"
+        );
+        assert_eq!(
+            std::fs::read(&second).expect("read second export"),
+            b"{\"second\":true}"
+        );
+    }
+
+    #[test]
+    fn save_media_file_invalid_base64_error_is_unchanged_and_writes_nothing() {
+        let Some(dir) = scratch_dir_under_allowed_root("invalid-base64") else {
+            return; // no resolvable media root in this environment
+        };
+        let path = dir.join("never-written.bin");
+
+        let err = tauri::async_runtime::block_on(save_media_file(SaveMediaFileInput {
+            base64_content: "not base64!".to_string(),
+            path: path.display().to_string(),
+        }))
+        .expect_err("malformed base64 must fail before touching the filesystem");
+
+        assert!(
+            err.contains("decode base64 content"),
+            "unexpected error: {err}"
+        );
+        assert!(!path.exists(), "no file may be created when decoding fails");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

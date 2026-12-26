@@ -1,6 +1,6 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::DbError;
@@ -10,6 +10,7 @@ use crate::DbError;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummaryRow {
     pub id: String,
@@ -37,6 +38,7 @@ pub struct SessionSummaryRow {
 // Session detail row (inspector view)
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct SessionDetailRow {
     pub id: String,
     pub session_summary_id: String,
@@ -59,6 +61,11 @@ pub struct SessionDetailRow {
     /// the configured upstream proxy. NULL when unknown/not applicable.
     pub via_upstream_proxy: Option<bool>,
     pub failure_message: Option<String>,
+    /// Per-direction body capture state: `empty`, `present` or `dropped`.
+    /// NULL means the state was never recorded (legacy rows or a pending
+    /// record); callers must not mistake NULL for a confirmed empty body.
+    pub request_body_state: Option<String>,
+    pub response_body_state: Option<String>,
 }
 
 fn u128_to_i64_saturating(value: u128) -> i64 {
@@ -163,55 +170,121 @@ pub fn upsert_session(
     // row's own `id` is left untouched so the documented "{summary_id}-detail"
     // convention stays stable. (session_details has no child tables, so a plain
     // upsert cannot cascade-delete anything.)
-    tx.execute(
-        "INSERT INTO session_details
-            (id, session_summary_id, query_params, cookies,
-             request_headers, response_headers, raw_request, raw_response,
-             client_address, server_ip, tls_cipher_suite, tls_protocol,
-             request_body_ref, response_body_ref, timing,
-             trailers, h2_stream_id, via_upstream_proxy, failure_message)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-         ON CONFLICT(session_summary_id) DO UPDATE SET
-             query_params=excluded.query_params,
-             cookies=excluded.cookies,
-             request_headers=excluded.request_headers,
-             response_headers=excluded.response_headers,
-             raw_request=excluded.raw_request,
-             raw_response=excluded.raw_response,
-             client_address=excluded.client_address,
-             server_ip=excluded.server_ip,
-             tls_cipher_suite=excluded.tls_cipher_suite,
-             tls_protocol=excluded.tls_protocol,
-             request_body_ref=excluded.request_body_ref,
-             response_body_ref=excluded.response_body_ref,
-             timing=excluded.timing,
-             trailers=excluded.trailers,
-             h2_stream_id=excluded.h2_stream_id,
-             via_upstream_proxy=excluded.via_upstream_proxy,
-             failure_message=excluded.failure_message",
-        params![
-            detail.id,
-            detail.session_summary_id,
-            detail.query_params,
-            detail.cookies,
-            detail.request_headers,
-            detail.response_headers,
-            detail.raw_request,
-            detail.raw_response,
-            detail.client_address,
-            detail.server_ip,
-            detail.tls_cipher_suite,
-            detail.tls_protocol,
-            detail.request_body_ref,
-            detail.response_body_ref,
-            detail.timing,
-            detail.trailers,
-            detail.h2_stream_id,
-            detail.via_upstream_proxy,
-            detail.failure_message,
-        ],
-    )
-    .map_err(|e| DbError::query("upsert session detail", e))?;
+    // A database opened read-only or migrated by an older build may still lack
+    // the optional body-state columns. Writable opens always migrate first, so
+    // this fallback only keeps unmigrated/legacy callers working instead of
+    // failing their upsert; the state is then simply not recorded.
+    let body_states_available = crate::connection::table_has_columns(
+        conn,
+        "session_details",
+        &["request_body_state", "response_body_state"],
+    )?;
+    if body_states_available {
+        tx.execute(
+            "INSERT INTO session_details
+                (id, session_summary_id, query_params, cookies,
+                 request_headers, response_headers, raw_request, raw_response,
+                 client_address, server_ip, tls_cipher_suite, tls_protocol,
+                 request_body_ref, response_body_ref, timing,
+                 trailers, h2_stream_id, via_upstream_proxy, failure_message,
+                 request_body_state, response_body_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             ON CONFLICT(session_summary_id) DO UPDATE SET
+                 query_params=excluded.query_params,
+                 cookies=excluded.cookies,
+                 request_headers=excluded.request_headers,
+                 response_headers=excluded.response_headers,
+                 raw_request=excluded.raw_request,
+                 raw_response=excluded.raw_response,
+                 client_address=excluded.client_address,
+                 server_ip=excluded.server_ip,
+                 tls_cipher_suite=excluded.tls_cipher_suite,
+                 tls_protocol=excluded.tls_protocol,
+                 request_body_ref=excluded.request_body_ref,
+                 response_body_ref=excluded.response_body_ref,
+                 timing=excluded.timing,
+                 trailers=excluded.trailers,
+                 h2_stream_id=excluded.h2_stream_id,
+                 via_upstream_proxy=excluded.via_upstream_proxy,
+                 failure_message=excluded.failure_message,
+                 request_body_state=excluded.request_body_state,
+                 response_body_state=excluded.response_body_state",
+            params![
+                detail.id,
+                detail.session_summary_id,
+                detail.query_params,
+                detail.cookies,
+                detail.request_headers,
+                detail.response_headers,
+                detail.raw_request,
+                detail.raw_response,
+                detail.client_address,
+                detail.server_ip,
+                detail.tls_cipher_suite,
+                detail.tls_protocol,
+                detail.request_body_ref,
+                detail.response_body_ref,
+                detail.timing,
+                detail.trailers,
+                detail.h2_stream_id,
+                detail.via_upstream_proxy,
+                detail.failure_message,
+                detail.request_body_state,
+                detail.response_body_state,
+            ],
+        )
+        .map_err(|e| DbError::query("upsert session detail", e))?;
+    } else {
+        tx.execute(
+            "INSERT INTO session_details
+                (id, session_summary_id, query_params, cookies,
+                 request_headers, response_headers, raw_request, raw_response,
+                 client_address, server_ip, tls_cipher_suite, tls_protocol,
+                 request_body_ref, response_body_ref, timing,
+                 trailers, h2_stream_id, via_upstream_proxy, failure_message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(session_summary_id) DO UPDATE SET
+                 query_params=excluded.query_params,
+                 cookies=excluded.cookies,
+                 request_headers=excluded.request_headers,
+                 response_headers=excluded.response_headers,
+                 raw_request=excluded.raw_request,
+                 raw_response=excluded.raw_response,
+                 client_address=excluded.client_address,
+                 server_ip=excluded.server_ip,
+                 tls_cipher_suite=excluded.tls_cipher_suite,
+                 tls_protocol=excluded.tls_protocol,
+                 request_body_ref=excluded.request_body_ref,
+                 response_body_ref=excluded.response_body_ref,
+                 timing=excluded.timing,
+                 trailers=excluded.trailers,
+                 h2_stream_id=excluded.h2_stream_id,
+                 via_upstream_proxy=excluded.via_upstream_proxy,
+                 failure_message=excluded.failure_message",
+            params![
+                detail.id,
+                detail.session_summary_id,
+                detail.query_params,
+                detail.cookies,
+                detail.request_headers,
+                detail.response_headers,
+                detail.raw_request,
+                detail.raw_response,
+                detail.client_address,
+                detail.server_ip,
+                detail.tls_cipher_suite,
+                detail.tls_protocol,
+                detail.request_body_ref,
+                detail.response_body_ref,
+                detail.timing,
+                detail.trailers,
+                detail.h2_stream_id,
+                detail.via_upstream_proxy,
+                detail.failure_message,
+            ],
+        )
+        .map_err(|e| DbError::query("upsert session detail", e))?;
+    }
 
     tx.commit()
         .map_err(|e| DbError::query("commit upsert session transaction", e))?;
@@ -306,43 +379,95 @@ pub fn load_session_detail(
     } else {
         "NULL AS failure_message"
     };
+    let body_states_available = crate::connection::table_has_columns(
+        conn,
+        "session_details",
+        &["request_body_state", "response_body_state"],
+    )?;
+    let (request_state_column, response_state_column) = if body_states_available {
+        ("request_body_state", "response_body_state")
+    } else {
+        ("NULL AS request_body_state", "NULL AS response_body_state")
+    };
     let query = format!(
         "SELECT id, session_summary_id, query_params, cookies,
                 request_headers, response_headers, raw_request, raw_response,
                 client_address, server_ip, tls_cipher_suite, tls_protocol,
                 request_body_ref, response_body_ref, timing,
-                trailers, h2_stream_id, via_upstream_proxy, {failure_column}
+                trailers, h2_stream_id, via_upstream_proxy, {failure_column},
+                {request_state_column}, {response_state_column}
          FROM session_details WHERE session_summary_id=?1"
     );
-    let result = conn.query_row(&query, params![id], |row| {
-        Ok(SessionDetailRow {
-            id: row.get(0)?,
-            session_summary_id: row.get(1)?,
-            query_params: row.get(2)?,
-            cookies: row.get(3)?,
-            request_headers: row.get(4)?,
-            response_headers: row.get(5)?,
-            raw_request: row.get(6)?,
-            raw_response: row.get(7)?,
-            client_address: row.get(8)?,
-            server_ip: row.get(9)?,
-            tls_cipher_suite: row.get(10)?,
-            tls_protocol: row.get(11)?,
-            request_body_ref: row.get(12)?,
-            response_body_ref: row.get(13)?,
-            timing: row.get(14)?,
-            trailers: row.get(15)?,
-            h2_stream_id: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
-            via_upstream_proxy: row.get::<_, Option<i64>>(17)?.map(|v| v != 0),
-            failure_message: row.get(18)?,
-        })
-    });
+    let result = conn.query_row(&query, params![id], row_to_detail);
 
     match result {
         Ok(detail) => Ok(Some(detail)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(DbError::query("load session detail", e)),
     }
+}
+
+/// Read both rows in one SQLite snapshot on a migrated desktop connection.
+/// Read-only clients opening older schemas keep using the compatible loaders
+/// above. The detail columns come first; the summary decoder uses names.
+pub fn load_migrated_session_snapshot(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(SessionDetailRow, SessionSummaryRow)>, DbError> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT d.id AS detail_id, d.session_summary_id, d.query_params, d.cookies,
+                    d.request_headers, d.response_headers, d.raw_request, d.raw_response,
+                    d.client_address, d.server_ip, d.tls_cipher_suite, d.tls_protocol,
+                    d.request_body_ref, d.response_body_ref, d.timing, d.trailers,
+                    d.h2_stream_id, d.via_upstream_proxy, d.failure_message,
+                    d.request_body_state, d.response_body_state,
+                    s.id, s.method, s.host, s.path, s.protocol, s.scheme, s.http_version,
+                    s.transport_protocol, s.application_protocol, s.started_at, s.finished_at,
+                    s.duration_ms, s.size_bytes, s.status_code, s.url, s.response_mime_type,
+                    s.failure_origin, s.failure_kind
+             FROM session_summaries s JOIN session_details d ON d.session_summary_id = s.id
+             WHERE s.id = ?1",
+        )
+        .map_err(|e| DbError::query("prepare session snapshot", e))?;
+    let mut rows = statement
+        .query([id])
+        .map_err(|e| DbError::query("query session snapshot", e))?;
+    let Some(row) = rows
+        .next()
+        .map_err(|e| DbError::query("read session snapshot", e))?
+    else {
+        return Ok(None);
+    };
+    let detail = row_to_detail(row).map_err(|e| DbError::query("load session detail", e))?;
+    let summary = row_to_summary(row).map_err(|e| DbError::query("load session summary", e))?;
+    Ok(Some((detail, summary)))
+}
+
+fn row_to_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionDetailRow> {
+    Ok(SessionDetailRow {
+        id: row.get(0)?,
+        session_summary_id: row.get(1)?,
+        query_params: row.get(2)?,
+        cookies: row.get(3)?,
+        request_headers: row.get(4)?,
+        response_headers: row.get(5)?,
+        raw_request: row.get(6)?,
+        raw_response: row.get(7)?,
+        client_address: row.get(8)?,
+        server_ip: row.get(9)?,
+        tls_cipher_suite: row.get(10)?,
+        tls_protocol: row.get(11)?,
+        request_body_ref: row.get(12)?,
+        response_body_ref: row.get(13)?,
+        timing: row.get(14)?,
+        trailers: row.get(15)?,
+        h2_stream_id: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
+        via_upstream_proxy: row.get::<_, Option<i64>>(17)?.map(|v| v != 0),
+        failure_message: row.get(18)?,
+        request_body_state: row.get(19)?,
+        response_body_state: row.get(20)?,
+    })
 }
 
 /// Maximum number of bound variables per statement. SQLite caps this at
@@ -399,7 +524,8 @@ pub fn delete_sessions_by_ids(conn: &Connection, ids: &[String]) -> Result<usize
     Ok(total_deleted)
 }
 
-/// Delete all sessions (summaries cascade to details and ws_messages).
+/// Delete sessions, their dependent records and the associated test timelines
+/// atomically. A caller restoring a UI snapshot on failure needs all rows back.
 pub fn clear_all_sessions(conn: &Connection) -> Result<(), DbError> {
     // L9: delete only the parent table and let the declared FK ON DELETE CASCADE
     // remove every child row (session_details, ws_messages, *_runs / *_run_entries,
@@ -413,6 +539,7 @@ pub fn clear_all_sessions(conn: &Connection) -> Result<(), DbError> {
         .map_err(|e| DbError::query("begin clear sessions transaction", e))?;
     tx.execute("DELETE FROM session_summaries", [])
         .map_err(|e| DbError::query("clear session summaries", e))?;
+    crate::test_timelines::clear_in_transaction(&tx)?;
     tx.commit()
         .map_err(|e| DbError::query("commit clear sessions transaction", e))?;
     Ok(())
@@ -443,6 +570,45 @@ pub struct WsMessageRow {
 pub struct WsMessagePage {
     pub items: Vec<WsMessageRow>,
     pub next_cursor: Option<String>,
+    pub truncated: bool,
+}
+
+/// Metadata for one WebSocket message row, without loading the payload text.
+///
+/// The MCP sidecar uses this together with [`read_ws_payload_prefix`] to apply a
+/// byte budget before any large `payload_text` value is materialized in memory.
+#[derive(Debug, Clone)]
+pub struct WsMessageCandidate {
+    pub id: String,
+    pub session_id: String,
+    pub direction: String,
+    pub timestamp: String,
+    pub opcode: String,
+    pub has_payload_text: bool,
+    /// Byte length of the stored UTF-8 `payload_text` column (0 when NULL).
+    pub payload_bytes: usize,
+    pub payload_size: usize,
+    pub fin: bool,
+    pub truncated: bool,
+    /// Cursor pointing immediately after this row (stable `timestamp, id` order).
+    pub cursor_after: String,
+}
+
+/// One bounded metadata page of WebSocket rows.
+#[derive(Debug, Clone)]
+pub struct WsMessageCandidatePage {
+    pub items: Vec<WsMessageCandidate>,
+    /// True when the table has at least one matching row after `items.last()`.
+    pub has_more: bool,
+}
+
+/// A UTF-8-safe prefix of one stored WebSocket text payload.
+#[derive(Debug, Clone)]
+pub struct WsPayloadPrefix {
+    pub text: String,
+    /// Number of raw UTF-8 bytes returned in `text`.
+    pub returned_bytes: usize,
+    /// True when the stored payload has more bytes than `returned_bytes`.
     pub truncated: bool,
 }
 
@@ -639,6 +805,168 @@ pub fn search_ws_messages_page(
     })
 }
 
+/// List WebSocket message metadata in the same deterministic cursor order as
+/// [`search_ws_messages_page`], without reading `payload_text` bodies.
+///
+/// `limit` is clamped to 1..=100. At most `limit` rows are returned; `has_more`
+/// reports whether another matching row exists after the last returned row.
+/// If no rows match, the page is empty and `has_more` is false.
+pub fn list_ws_message_candidates(
+    conn: &Connection,
+    session_id: &str,
+    direction: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<WsMessageCandidatePage, DbError> {
+    let limit = limit.clamp(1, 100);
+    let cursor = cursor.map(decode_ws_cursor).transpose()?;
+    let mut conditions = vec!["session_id = ?1".to_string()];
+    let mut values = vec![rusqlite::types::Value::Text(session_id.to_string())];
+    let mut index = 2usize;
+
+    if let Some(direction) = direction.map(str::trim).filter(|value| !value.is_empty()) {
+        conditions.push(format!("direction = ?{index}"));
+        values.push(rusqlite::types::Value::Text(direction.to_string()));
+        index += 1;
+    }
+
+    if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
+        conditions.push(format!("LOWER(payload_text) LIKE ?{index} ESCAPE '\\'"));
+        values.push(rusqlite::types::Value::Text(format!(
+            "%{}%",
+            escape_like_pattern(&query.to_lowercase())
+        )));
+        index += 1;
+    }
+
+    if let Some(cursor) = cursor {
+        conditions.push(format!(
+            "(timestamp > ?{index} OR (timestamp = ?{index} AND id > ?{next}))",
+            next = index + 1
+        ));
+        values.push(rusqlite::types::Value::Text(cursor.timestamp));
+        values.push(rusqlite::types::Value::Text(cursor.id));
+        index += 2;
+    }
+
+    let sql = format!(
+        "SELECT id, session_id, direction, timestamp, opcode,
+                payload_text IS NOT NULL AS has_payload,
+                COALESCE(LENGTH(CAST(payload_text AS BLOB)), 0) AS payload_bytes,
+                payload_size, fin, truncated
+         FROM ws_messages
+         WHERE {}
+         ORDER BY timestamp ASC, id ASC
+         LIMIT ?{index}",
+        conditions.join(" AND ")
+    );
+    values.push(rusqlite::types::Value::Integer((limit + 1) as i64));
+
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|error| DbError::query("prepare ws message candidates", error))?;
+    let rows: Result<Vec<WsMessageCandidate>, DbError> = statement
+        .query_map(rusqlite::params_from_iter(values), |row| {
+            let id: String = row.get("id")?;
+            let timestamp: String = row.get("timestamp")?;
+            let raw_payload_bytes: i64 = row.get("payload_bytes")?;
+            Ok(WsMessageCandidate {
+                cursor_after: String::new(),
+                id,
+                session_id: row.get("session_id")?,
+                direction: row.get("direction")?,
+                timestamp,
+                opcode: row.get("opcode")?,
+                has_payload_text: row.get::<_, i32>("has_payload")? != 0,
+                payload_bytes: usize::try_from(raw_payload_bytes.max(0)).unwrap_or(usize::MAX),
+                payload_size: usize::try_from(row.get::<_, i64>("payload_size")?.max(0))
+                    .unwrap_or(usize::MAX),
+                fin: row.get::<_, i32>("fin")? != 0,
+                truncated: row.get::<_, i32>("truncated")? != 0,
+            })
+        })
+        .map_err(|error| DbError::query("query ws message candidates", error))?
+        .map(|row| row.map_err(|error| DbError::query("decode ws message candidate", error)))
+        .collect();
+    let mut rows = rows?;
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    for row in &mut rows {
+        row.cursor_after = encode_ws_cursor(&row.timestamp, &row.id)?;
+    }
+    Ok(WsMessageCandidatePage {
+        items: rows,
+        has_more,
+    })
+}
+
+/// Read at most `max_bytes` bytes from the start of one stored `payload_text`.
+///
+/// Only the requested prefix is selected from SQLite; large payloads are never
+/// fully materialized. A prefix that ends inside a multi-byte UTF-8 sequence is
+/// trimmed to the last complete code point, so `text` is always valid UTF-8.
+/// Returns `Ok(None)` when the message row does not exist or `payload_text` is
+/// NULL.
+pub fn read_ws_payload_prefix(
+    conn: &Connection,
+    message_id: &str,
+    max_bytes: usize,
+) -> Result<Option<WsPayloadPrefix>, DbError> {
+    let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+    let row = conn
+        .query_row(
+            "SELECT payload_text IS NOT NULL AS has_payload,
+                    COALESCE(LENGTH(CAST(payload_text AS BLOB)), 0) AS payload_bytes,
+                    substr(CAST(payload_text AS BLOB), 1, ?2) AS payload_prefix
+             FROM ws_messages WHERE id = ?1",
+            params![message_id, max_bytes],
+            |row| {
+                Ok((
+                    row.get::<_, i32>("has_payload")? != 0,
+                    row.get::<_, i64>("payload_bytes")?.max(0) as u64,
+                    row.get::<_, Option<Vec<u8>>>("payload_prefix")?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| DbError::query("read ws payload prefix", error))?;
+    let Some((has_payload, total_bytes, prefix)) = row else {
+        return Ok(None);
+    };
+    if !has_payload {
+        return Ok(None);
+    }
+    let prefix = prefix.unwrap_or_default();
+    let total_bytes = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+    if prefix.len() >= total_bytes {
+        let text = String::from_utf8(prefix).map_err(|_| {
+            DbError::Validation("stored WebSocket payload is not valid UTF-8".to_string())
+        })?;
+        let returned_bytes = text.len();
+        return Ok(Some(WsPayloadPrefix {
+            text,
+            returned_bytes,
+            truncated: false,
+        }));
+    }
+    let valid_len = match std::str::from_utf8(&prefix) {
+        Ok(_) => prefix.len(),
+        Err(error) => error.valid_up_to(),
+    };
+    let text = std::str::from_utf8(&prefix[..valid_len])
+        .map(str::to_string)
+        .unwrap_or_default();
+    let returned_bytes = text.len();
+    Ok(Some(WsPayloadPrefix {
+        text,
+        returned_bytes,
+        truncated: true,
+    }))
+}
+
 fn encode_ws_cursor(timestamp: &str, id: &str) -> Result<String, DbError> {
     let payload = WsCursorPayload {
         version: WS_CURSOR_VERSION,
@@ -765,6 +1093,8 @@ mod tests {
             h2_stream_id: None,
             via_upstream_proxy: None,
             failure_message: None,
+            request_body_state: None,
+            response_body_state: None,
         }
     }
 
@@ -786,6 +1116,37 @@ mod tests {
 
         let loaded_detail = load_session_detail(&conn, "s1").unwrap().unwrap();
         assert_eq!(loaded_detail.server_ip, Some("1.2.3.4".into()));
+    }
+
+    #[test]
+    fn migrated_snapshot_matches_the_compatible_loaders_after_a_terminal_update() {
+        let conn = test_conn();
+        let mut summary = test_summary("s1", "example.com");
+        let mut detail = test_detail("s1");
+        summary.status_code = 0;
+        upsert_session(&conn, &summary, &detail).unwrap();
+        let pending = load_migrated_session_snapshot(&conn, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.1.status_code, 0);
+
+        summary.status_code = 502;
+        summary.failure_origin = Some("upstream".into());
+        summary.failure_kind = Some("connection_failed".into());
+        detail.failure_message = Some("Connection failed".into());
+        detail.request_body_state = Some("present".into());
+        detail.response_body_state = Some("dropped".into());
+        detail.h2_stream_id = Some(3);
+        detail.via_upstream_proxy = Some(true);
+        upsert_session(&conn, &summary, &detail).unwrap();
+
+        let (snapshot_detail, snapshot_summary) = load_migrated_session_snapshot(&conn, "s1")
+            .unwrap()
+            .unwrap();
+        let expected_detail = load_session_detail(&conn, "s1").unwrap().unwrap();
+        let expected_summary = load_session_summary(&conn, "s1").unwrap().unwrap();
+        assert_eq!(snapshot_detail, expected_detail);
+        assert_eq!(snapshot_summary, expected_summary);
     }
 
     #[test]
@@ -1248,6 +1609,134 @@ mod tests {
         assert_eq!(all_ids, vec!["wm-a", "wm-b", "wm-c"]);
     }
 
+    #[test]
+    fn ws_candidates_paginate_with_cursors_and_prefix_reads_stay_bounded() {
+        let conn = test_conn();
+        upsert_session(
+            &conn,
+            &test_summary("ws-budget", "ws.example.com"),
+            &test_detail("ws-budget"),
+        )
+        .unwrap();
+        let large = "x".repeat(2 * 1024 * 1024);
+        for (id, payload) in [
+            ("wm-1", large.clone()),
+            ("wm-2", "small".to_string()),
+            ("wm-3", large.clone()),
+        ] {
+            insert_ws_message(
+                &conn,
+                &WsMessageRow {
+                    id: id.into(),
+                    session_id: "ws-budget".into(),
+                    direction: "clientToServer".into(),
+                    timestamp: "2026-04-19T00:00:01Z".into(),
+                    opcode: "text".into(),
+                    payload_size: payload.len(),
+                    payload_text: Some(payload),
+                    fin: true,
+                    truncated: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let first = list_ws_message_candidates(&conn, "ws-budget", None, None, 2, None).unwrap();
+        assert_eq!(first.items.len(), 2);
+        assert!(first.has_more);
+        assert_eq!(first.items[0].id, "wm-1");
+        assert!(first.items[0].has_payload_text);
+        assert_eq!(first.items[0].payload_bytes, large.len());
+        assert_eq!(first.items[1].payload_bytes, 5);
+        let cursor = first.items.last().unwrap().cursor_after.clone();
+
+        let second =
+            list_ws_message_candidates(&conn, "ws-budget", None, None, 2, Some(&cursor)).unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert!(!second.has_more);
+        assert_eq!(second.items[0].id, "wm-3");
+
+        let prefix = read_ws_payload_prefix(&conn, "wm-1", 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefix.text.len(), 4096);
+        assert_eq!(prefix.returned_bytes, 4096);
+        assert!(prefix.truncated);
+
+        let full = read_ws_payload_prefix(&conn, "wm-2", 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.text, "small");
+        assert_eq!(full.returned_bytes, 5);
+        assert!(!full.truncated);
+
+        // The legacy full-payload page API is unchanged.
+        let legacy = search_ws_messages_page(&conn, "ws-budget", None, None, 100, None).unwrap();
+        assert_eq!(legacy.items.len(), 3);
+        assert_eq!(
+            legacy.items[0].payload_text.as_deref().unwrap().len(),
+            large.len()
+        );
+        assert!(!legacy.truncated);
+    }
+
+    #[test]
+    fn ws_payload_prefix_trims_partial_utf8_and_handles_null_payloads() {
+        let conn = test_conn();
+        upsert_session(
+            &conn,
+            &test_summary("ws-utf8", "ws.example.com"),
+            &test_detail("ws-utf8"),
+        )
+        .unwrap();
+        let text = "a\u{4f60}b"; // 1 + 3 + 1 bytes
+        for (id, payload) in [("wm-text", Some(text.to_string())), ("wm-binary", None)] {
+            insert_ws_message(
+                &conn,
+                &WsMessageRow {
+                    id: id.into(),
+                    session_id: "ws-utf8".into(),
+                    direction: "serverToClient".into(),
+                    timestamp: "2026-04-19T00:00:01Z".into(),
+                    opcode: if payload.is_some() { "text" } else { "binary" }.into(),
+                    payload_size: payload.as_ref().map_or(0, String::len),
+                    payload_text: payload,
+                    fin: true,
+                    truncated: false,
+                },
+            )
+            .unwrap();
+        }
+
+        // Cutting inside the multi-byte character must back off to "a".
+        let cut = read_ws_payload_prefix(&conn, "wm-text", 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cut.text, "a");
+        assert_eq!(cut.returned_bytes, 1);
+        assert!(cut.truncated);
+
+        let exact_codepoint = read_ws_payload_prefix(&conn, "wm-text", 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact_codepoint.text, "a\u{4f60}");
+        assert_eq!(exact_codepoint.returned_bytes, 4);
+        assert!(exact_codepoint.truncated);
+
+        let complete = read_ws_payload_prefix(&conn, "wm-text", 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.text, text);
+        assert!(!complete.truncated);
+
+        assert!(read_ws_payload_prefix(&conn, "wm-binary", 4096)
+            .unwrap()
+            .is_none());
+        assert!(read_ws_payload_prefix(&conn, "missing", 4096)
+            .unwrap()
+            .is_none());
+    }
+
     // A corrupt/out-of-range value in the DB must be clamped to a non-negative
     // value instead of wrapping to a huge unsigned number (mirrors
     // i32_to_port in workspaces.rs).
@@ -1269,5 +1758,56 @@ mod tests {
         assert_eq!(loaded.duration_ms, 0);
         assert_eq!(loaded.size_bytes, 0);
         assert_eq!(loaded.status_code, 65535);
+    }
+
+    #[test]
+    fn body_capture_state_columns_round_trip() {
+        let conn = test_conn();
+        let mut detail = test_detail("s-state");
+        detail.request_body_state = Some("dropped".into());
+        detail.response_body_state = Some("present".into());
+        upsert_session(&conn, &test_summary("s-state", "a.com"), &detail).unwrap();
+
+        let loaded = load_session_detail(&conn, "s-state").unwrap().unwrap();
+        assert_eq!(loaded.request_body_state.as_deref(), Some("dropped"));
+        assert_eq!(loaded.response_body_state.as_deref(), Some("present"));
+
+        // A re-upsert replaces the recorded states (NULL clears them).
+        detail.request_body_state = Some("empty".into());
+        detail.response_body_state = None;
+        upsert_session(&conn, &test_summary("s-state", "a.com"), &detail).unwrap();
+        let loaded = load_session_detail(&conn, "s-state").unwrap().unwrap();
+        assert_eq!(loaded.request_body_state.as_deref(), Some("empty"));
+        assert_eq!(loaded.response_body_state, None);
+    }
+
+    #[test]
+    fn legacy_session_detail_without_state_columns_reads_null_and_upserts() {
+        let conn = test_conn();
+        // Simulate a database written before the body-state columns existed.
+        conn.execute_batch(
+            "ALTER TABLE session_details DROP COLUMN request_body_state;
+             ALTER TABLE session_details DROP COLUMN response_body_state;",
+        )
+        .unwrap();
+
+        let mut detail = test_detail("s-legacy");
+        detail.request_body_state = Some("dropped".into());
+        detail.response_body_state = Some("present".into());
+        upsert_session(&conn, &test_summary("s-legacy", "a.com"), &detail)
+            .expect("upsert must tolerate a legacy session_details schema");
+
+        let loaded = load_session_detail(&conn, "s-legacy")
+            .expect("load must tolerate a legacy session_details schema")
+            .unwrap();
+        assert_eq!(loaded.request_body_state, None);
+        assert_eq!(loaded.response_body_state, None);
+        // The remaining columns are still read normally.
+        assert_eq!(loaded.server_ip.as_deref(), Some("1.2.3.4"));
+
+        // The summary path keeps working against the same legacy schema.
+        let summaries = load_recent_summaries(&conn, 10).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, "s-legacy");
     }
 }

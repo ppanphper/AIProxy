@@ -14,7 +14,10 @@ pub(crate) enum TimeoutKind {
     WsFrameIdle,
     WsFrameRead,
     WsCaptureSend,
+    CaptureSend,
+    PreTunnelWrite,
     ResponseBodyReadIdle,
+    GrpcIdle,
     WsUpstreamBodyReadIdle,
     UpstreamProxyDial,
     UpstreamPoolIdle,
@@ -49,7 +52,23 @@ impl TimeoutKind {
             // connection permit (review M-12). Short — the frame is simply
             // dropped on timeout.
             Self::WsCaptureSend => Duration::from_secs(2),
+            // Bounds how long a terminal capture (the final session detail)
+            // may wait for queue/byte budget before being dropped. Capture is
+            // a side channel: a slow collector must not stall the response or
+            // pin the connection path. Pending captures never wait at all.
+            Self::CaptureSend => Duration::from_millis(100),
+            // Bounds the pre-relay writes to the client: the CONNECT 200
+            // answer and plaintext error responses. These are a few hundred
+            // bytes, so a healthy TCP buffer absorbs them; a stuck write
+            // means the peer advertises a zero window or vanished behind a
+            // NAT. Without a cap such a write pins this connection's permit
+            // forever (P0-2 residual entry). A plain total cap is enough —
+            // no progress tracking needed at this size.
+            Self::PreTunnelWrite => Duration::from_secs(30),
             Self::ResponseBodyReadIdle => Duration::from_secs(30),
+            // A gRPC call may be one-way for extended periods. Only silence
+            // in *both* directions expires a live RPC.
+            Self::GrpcIdle => Duration::from_secs(10 * 60),
             Self::WsUpstreamBodyReadIdle => Duration::from_secs(10),
             Self::UpstreamProxyDial => Duration::from_secs(20),
             Self::UpstreamPoolIdle => Duration::from_secs(60),
@@ -73,7 +92,10 @@ impl TimeoutKind {
         static WS_FRAME_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static WS_FRAME_READ_MS: AtomicU64 = AtomicU64::new(0);
         static WS_CAPTURE_SEND_MS: AtomicU64 = AtomicU64::new(0);
+        static CAPTURE_SEND_MS: AtomicU64 = AtomicU64::new(0);
+        static PRE_TUNNEL_WRITE_MS: AtomicU64 = AtomicU64::new(0);
         static RESPONSE_BODY_READ_IDLE_MS: AtomicU64 = AtomicU64::new(0);
+        static GRPC_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static WS_UPSTREAM_BODY_READ_IDLE_MS: AtomicU64 = AtomicU64::new(0);
         static UPSTREAM_PROXY_DIAL_MS: AtomicU64 = AtomicU64::new(0);
         static UPSTREAM_POOL_IDLE_MS: AtomicU64 = AtomicU64::new(0);
@@ -93,7 +115,10 @@ impl TimeoutKind {
             Self::WsFrameIdle => &WS_FRAME_IDLE_MS,
             Self::WsFrameRead => &WS_FRAME_READ_MS,
             Self::WsCaptureSend => &WS_CAPTURE_SEND_MS,
+            Self::CaptureSend => &CAPTURE_SEND_MS,
+            Self::PreTunnelWrite => &PRE_TUNNEL_WRITE_MS,
             Self::ResponseBodyReadIdle => &RESPONSE_BODY_READ_IDLE_MS,
+            Self::GrpcIdle => &GRPC_IDLE_MS,
             Self::WsUpstreamBodyReadIdle => &WS_UPSTREAM_BODY_READ_IDLE_MS,
             Self::UpstreamProxyDial => &UPSTREAM_PROXY_DIAL_MS,
             Self::UpstreamPoolIdle => &UPSTREAM_POOL_IDLE_MS,
@@ -157,7 +182,10 @@ mod tests {
             TimeoutKind::WsFrameIdle,
             TimeoutKind::WsFrameRead,
             TimeoutKind::WsCaptureSend,
+            TimeoutKind::CaptureSend,
+            TimeoutKind::PreTunnelWrite,
             TimeoutKind::ResponseBodyReadIdle,
+            TimeoutKind::GrpcIdle,
             TimeoutKind::WsUpstreamBodyReadIdle,
             TimeoutKind::UpstreamProxyDial,
             TimeoutKind::UpstreamPoolIdle,
@@ -170,8 +198,12 @@ mod tests {
         assert!(kinds.into_iter().all(|kind| timeout(kind) > Duration::ZERO));
     }
 
-    #[test]
-    fn test_override_is_scoped_to_one_kind() {
+    #[tokio::test]
+    async fn test_override_is_scoped_to_one_kind() {
+        // Serialize with every other test that arms a process-global timeout
+        // override slot (notably the streaming upload tests), otherwise an
+        // unrelated override of `UpstreamRequest` can race this read/reset.
+        let _lock = crate::WS_TIMEOUT_TEST_LOCK.lock().await;
         let before = timeout(TimeoutKind::UpstreamRequest);
         let _guard =
             override_timeout_for_test(TimeoutKind::UpstreamRequest, Duration::from_millis(17));

@@ -25,7 +25,7 @@ You can also right-click a request in the Sessions list and choose **Create Rewr
 
 ## Import & export rules
 
-The **Rules** page header has **Export** / **Import** buttons (available on every tab). Export downloads a single `aiproxy-rules-YYYY-MM-DD.json` containing all rule kinds — Rewrite, Map Local / Map Remote, DNS mappings, Script, Breakpoints, and Throttling rules + profiles (`aiproxy.rules` format, version 1). Import opens a native `.json` picker followed by a preview dialog with per-kind checkboxes and counts; imported rules get fresh ids, arrive **disabled**, and land in the default workspace — nothing is overwritten.
+The **Rules** page header has **Export** / **Import** buttons (available on every tab). Export downloads a single `aiproxy-rules-YYYY-MM-DD.json` containing all rule kinds — Rewrite, Map Local / Map Remote, DNS mappings, Script, Breakpoints, and Throttling rules + profiles (`aiproxy.rules` format, version 1). Import opens a native `.json` picker followed by a preview dialog with per-kind checkboxes and counts; imported rules get fresh ids, arrive **disabled**, and land in the **active capture workspace captured when the preview opened** — nothing is overwritten. Cross-workspace imports create fresh throttle-profile ids and remap dependent throttle rules; importing rules without profiles skips rules whose profile is not already present in the target workspace. Switching workspace remounts the editors and discards unsaved drafts. See [Streaming Responses & Workspace Scope](./streaming-and-workspace-scope.md) for the full rules, counters, and SSE boundaries.
 
 ## Current capabilities
 
@@ -291,7 +291,8 @@ Notes:
 
 - When `Map Local` returns a local response directly, the request-stage Script doesn't run, but response-stage Rewrite / Script can still process that returned content
 - When the response body exceeds the capture limit (currently 20 MiB), AIProxy skips response Body rewrites to avoid performance issues with large files
-- HTTP/2 requests currently skip Body rewrites (recorded as a skipped trace entry)
+- HTTP/2 and HTTP/1.1 both support request/response body rewrites, including JSON field rewrites
+- For SSE responses, Response Body field rewrites apply per event while the stream is live; whole-body Replace still waits for the complete response
 
 ## Managing rules
 

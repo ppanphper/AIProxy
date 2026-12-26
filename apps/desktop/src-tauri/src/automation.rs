@@ -557,21 +557,21 @@ impl AppState {
             }
         };
         let kind = params.kind.as_deref();
-        if let Some(kind) = kind {
-            if !matches!(kind, "rewrite" | "map") {
-                return Err(AutomationError::new(
-                    "FEATURE_NOT_AVAILABLE",
-                    "only rewrite and map resources are available in this release",
-                ));
-            }
+        if let Some(kind) = kind
+            && !matches!(kind, "rewrite" | "map")
+        {
+            return Err(AutomationError::new(
+                "FEATURE_NOT_AVAILABLE",
+                "only rewrite and map resources are available in this release",
+            ));
         }
-        if let Some(lifecycle) = params.lifecycle.as_deref() {
-            if !matches!(lifecycle, "persistent" | "ephemeral") {
-                return Err(AutomationError::new(
-                    "INVALID_ARGUMENT",
-                    "lifecycle must be persistent or ephemeral",
-                ));
-            }
+        if let Some(lifecycle) = params.lifecycle.as_deref()
+            && !matches!(lifecycle, "persistent" | "ephemeral")
+        {
+            return Err(AutomationError::new(
+                "INVALID_ARGUMENT",
+                "lifecycle must be persistent or ephemeral",
+            ));
         }
 
         let metadata = {
@@ -599,10 +599,10 @@ impl AppState {
         let mut summaries = Vec::new();
         if kind.is_none() || kind == Some("rewrite") {
             for rule in self.read_rewrite_manager().list_rules() {
-                if let Some(scope_key) = scope_key.as_deref() {
-                    if scope_key != format!("workspace:{}", rule.workspace_id) {
-                        continue;
-                    }
+                if let Some(scope_key) = scope_key.as_deref()
+                    && scope_key != format!("workspace:{}", rule.workspace_id)
+                {
+                    continue;
                 }
                 let metadata = metadata_by_id.get(&("rewrite".to_string(), rule.id.clone()));
                 let summary = resource_summary_for_rewrite(
@@ -622,10 +622,10 @@ impl AppState {
         }
         if kind.is_none() || kind == Some("map") {
             for rule in self.read_map_manager().list_rules() {
-                if let Some(scope_key) = scope_key.as_deref() {
-                    if scope_key != format!("workspace:{}", rule.workspace_id) {
-                        continue;
-                    }
+                if let Some(scope_key) = scope_key.as_deref()
+                    && scope_key != format!("workspace:{}", rule.workspace_id)
+                {
+                    continue;
                 }
                 let metadata = metadata_by_id.get(&("map".to_string(), rule.id.clone()));
                 let summary = resource_summary_for_map(
@@ -1347,15 +1347,15 @@ impl AppState {
                 self.read_rewrite_manager().runtime_generation(),
             ));
         }
-        if let Some(expires_at) = change.expires_at.as_deref() {
-            if expires_at <= chrono::Utc::now().to_rfc3339().as_str() {
-                return Ok(expired_verification(
-                    &change,
-                    &params,
-                    "change has expired",
-                    self.read_rewrite_manager().runtime_generation(),
-                ));
-            }
+        if let Some(expires_at) = change.expires_at.as_deref()
+            && expires_at <= chrono::Utc::now().to_rfc3339().as_str()
+        {
+            return Ok(expired_verification(
+                &change,
+                &params,
+                "change has expired",
+                self.read_rewrite_manager().runtime_generation(),
+            ));
         }
         self.ensure_verification_targets_current(&change)?;
 
@@ -2349,26 +2349,23 @@ impl AppState {
                 })?,
             )
         };
-        if let Some(change_id) = pending_ephemeral_change {
-            if !ephemeral_changes
+        if let Some(change_id) = pending_ephemeral_change
+            && !ephemeral_changes
                 .iter()
                 .any(|change| change.id == change_id)
+        {
+            let conn = self.lock_db_for_ipc().map_err(AutomationError::internal)?;
+            if let Some(change) =
+                automation::load_automation_change_set(&conn, change_id).map_err(|error| {
+                    AutomationError::internal(format!("load pending ephemeral change: {error}"))
+                })?
+                && change.lifecycle == "ephemeral"
+                && matches!(
+                    change.status.as_str(),
+                    "committed" | "publish_failed" | "active"
+                )
             {
-                let conn = self.lock_db_for_ipc().map_err(AutomationError::internal)?;
-                if let Some(change) = automation::load_automation_change_set(&conn, change_id)
-                    .map_err(|error| {
-                        AutomationError::internal(format!("load pending ephemeral change: {error}"))
-                    })?
-                {
-                    if change.lifecycle == "ephemeral"
-                        && matches!(
-                            change.status.as_str(),
-                            "committed" | "publish_failed" | "active"
-                        )
-                    {
-                        ephemeral_changes.push(change);
-                    }
-                }
+                ephemeral_changes.push(change);
             }
         }
         let metadata_by_id = metadata
@@ -3210,14 +3207,12 @@ impl AppState {
                     ));
                 }
                 let platform = aiproxy_tls_manager::detect_platform();
-                if !aiproxy_tls_manager::is_cert_trusted_on_platform(
+                let trust = aiproxy_tls_manager::probe_cert_trust_on_platform(
                     storage.root_cert_path(),
                     platform,
-                ) {
-                    return Err(proxy_verification_unavailable(
-                        "CERTIFICATE_UNTRUSTED",
-                        "Trust the AIProxy root certificate before HTTPS proxy verification.",
-                    ));
+                );
+                if let Some(error) = proxy_verification_trust_error(trust) {
+                    return Err(error);
                 }
                 Ok(())
             })
@@ -3415,7 +3410,7 @@ impl AppState {
                 format!("Configure the local AIProxy proxy: {error}"),
             )
         })?;
-        let mut builder = reqwest::Client::builder()
+        let mut builder = aiproxy_proxy_core::apply_default_reqwest_tls(reqwest::Client::builder())
             .proxy(proxy)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20));
@@ -3830,6 +3825,31 @@ fn proxy_verification_unavailable(reason: &str, message: impl Into<String>) -> A
     let message = message.into();
     AutomationError::new("PROXY_VERIFICATION_UNAVAILABLE", message.clone())
         .with_details(json!({ "reason": reason, "message": message }))
+}
+
+/// Map the tri-state certificate trust probe to the HTTPS proxy-verification
+/// gate. Only a definitive `NotTrusted` keeps the `CERTIFICATE_UNTRUSTED`
+/// guidance; an `Unknown` probe (command failed, permission denied, ...) is
+/// reported as `CERTIFICATE_TRUST_CHECK_FAILED` with the structured reason
+/// instead of telling the user to (re)trust the certificate (O-2).
+fn proxy_verification_trust_error(
+    trust: aiproxy_tls_manager::TrustStatus,
+) -> Option<AutomationError> {
+    use aiproxy_tls_manager::TrustStatus;
+    match trust {
+        TrustStatus::Trusted => None,
+        TrustStatus::NotTrusted => Some(proxy_verification_unavailable(
+            "CERTIFICATE_UNTRUSTED",
+            "Trust the AIProxy root certificate before HTTPS proxy verification.",
+        )),
+        TrustStatus::Unknown(error) => Some(proxy_verification_unavailable(
+            "CERTIFICATE_TRUST_CHECK_FAILED",
+            format!(
+                "Could not verify whether the AIProxy root certificate is trusted ({}): {error}. Check the platform trust-check tool or retry; do not reinstall the certificate based on this failure alone.",
+                error.kind
+            ),
+        )),
+    }
 }
 
 fn validate_proxy_verification_target(
@@ -7110,12 +7130,14 @@ pub(crate) mod tests {
             raw_request_head: None,
             raw_response_head: None,
             request_body: None,
+            request_body_state: None,
             request_headers: vec![ProxyHeaderEntry {
                 name: "Host".to_string(),
                 value: "api.example.com".to_string(),
                 is_pseudo: None,
             }],
             response_body: None,
+            response_body_state: None,
             response_headers: Vec::new(),
             map_traces: Vec::new(),
             rewrite_traces: Vec::new(),
@@ -7207,5 +7229,41 @@ pub(crate) mod tests {
             "api.example.com",
             Some("other.example.com")
         ));
+    }
+
+    // O-2: HTTPS proxy verification must not turn a failed trust probe into
+    // "trust the certificate" guidance; Unknown gets its own reason code.
+    #[test]
+    fn proxy_verification_trust_gate_keeps_unknown_distinct_from_untrusted() {
+        assert!(
+            proxy_verification_trust_error(aiproxy_tls_manager::TrustStatus::Trusted).is_none()
+        );
+
+        let untrusted =
+            proxy_verification_trust_error(aiproxy_tls_manager::TrustStatus::NotTrusted).unwrap();
+        assert_eq!(untrusted.code, "PROXY_VERIFICATION_UNAVAILABLE");
+        let details = untrusted.details.unwrap();
+        assert_eq!(details["reason"], "CERTIFICATE_UNTRUSTED");
+        assert!(details["message"]
+            .as_str()
+            .unwrap()
+            .contains("Trust the AIProxy root certificate"));
+
+        let unknown = proxy_verification_trust_error(aiproxy_tls_manager::TrustStatus::Unknown(
+            aiproxy_tls_manager::TrustProbeError::command_spawn_failed(
+                "powershell",
+                "spawn blocked by EDR",
+            ),
+        ))
+        .unwrap();
+        assert_eq!(unknown.code, "PROXY_VERIFICATION_UNAVAILABLE");
+        let details = unknown.details.unwrap();
+        assert_eq!(details["reason"], "CERTIFICATE_TRUST_CHECK_FAILED");
+        let message = details["message"].as_str().unwrap();
+        assert!(
+            message.contains("Could not verify whether the AIProxy root certificate is trusted")
+        );
+        assert!(message.contains("spawn blocked by EDR"));
+        assert!(!message.contains("Trust the AIProxy root certificate before"));
     }
 }

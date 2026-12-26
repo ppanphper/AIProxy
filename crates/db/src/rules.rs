@@ -1847,6 +1847,8 @@ mod tests {
                 h2_stream_id: None,
                 via_upstream_proxy: None,
                 failure_message: None,
+                request_body_state: None,
+                response_body_state: None,
             },
         )
         .unwrap();
@@ -1966,6 +1968,8 @@ mod tests {
                 h2_stream_id: None,
                 via_upstream_proxy: None,
                 failure_message: None,
+                request_body_state: None,
+                response_body_state: None,
             },
         )
         .unwrap();

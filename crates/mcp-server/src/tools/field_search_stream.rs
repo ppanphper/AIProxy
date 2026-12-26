@@ -46,7 +46,31 @@ pub(super) fn scan_json<R: Read>(
     SearchVisitor {
         target,
         condition,
-        redactor,
+        redactor: Some(redactor),
+        path: &mut Vec::new(),
+        result: &mut matches,
+    }
+    .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(matches)
+}
+
+/// Scan a JSON document whose values were already produced by an explicit
+/// projection step (for example the MCP Protobuf decoder's `metadata` /
+/// `redacted-text` / `raw` modes). No second redaction pass runs and keys are
+/// never dropped for looking sensitive: the projection already masked dynamic
+/// keys and redacted scalar values, and raw mode is explicitly unredacted.
+pub(crate) fn scan_projected_json<R: Read>(
+    reader: R,
+    target: &FieldTarget,
+    condition: &FieldCondition,
+) -> Result<JsonMatches, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let mut matches = JsonMatches::default();
+    SearchVisitor {
+        target,
+        condition,
+        redactor: None,
         path: &mut Vec::new(),
         result: &mut matches,
     }
@@ -58,7 +82,7 @@ pub(super) fn scan_json<R: Read>(
 struct SearchVisitor<'a> {
     target: &'a FieldTarget,
     condition: &'a FieldCondition,
-    redactor: &'a Redactor,
+    redactor: Option<&'a Redactor>,
     path: &'a mut Vec<JsonPathSegment>,
     result: &'a mut JsonMatches,
 }
@@ -94,13 +118,12 @@ impl SearchVisitor<'_> {
     }
 
     fn record(&mut self, value_type: &str, value: Option<Value>) {
-        if let FieldCondition::Equals(expected) = self.condition {
-            if !value
+        if let FieldCondition::Equals(expected) = self.condition
+            && !value
                 .as_ref()
                 .is_some_and(|value| scalar_eq(expected, value))
-            {
-                return;
-            }
+        {
+            return;
         }
 
         let path = render_json_path(self.path);
@@ -188,13 +211,20 @@ impl<'de> Visitor<'de> for SearchVisitor<'_> {
 
     fn visit_str<E: serde::de::Error>(mut self, value: &str) -> Result<(), E> {
         if self.selected() {
-            if value.len() > MAX_SEARCH_STRING_BYTES {
-                // Do not compare strings that are too large to check for redaction.
-                self.result.limited = true;
-            } else if self.redactor.redact_text(value).records.is_empty() {
-                self.record("string", Some(Value::String(value.to_owned())));
-            } else {
-                self.result.redacted = true;
+            match self.redactor {
+                Some(redactor) => {
+                    if value.len() > MAX_SEARCH_STRING_BYTES {
+                        // Do not compare strings that are too large to check for redaction.
+                        self.result.limited = true;
+                    } else if redactor.redact_text(value).records.is_empty() {
+                        self.record("string", Some(Value::String(value.to_owned())));
+                    } else {
+                        self.result.redacted = true;
+                    }
+                }
+                None => {
+                    self.record("string", Some(Value::String(value.to_owned())));
+                }
             }
         }
         Ok(())
@@ -210,9 +240,9 @@ impl<'de> Visitor<'de> for SearchVisitor<'_> {
                 map.next_value_seed(DepthLimitedIgnoredSeed {
                     depth: self.path.len() + 1,
                 })?;
-            } else if self.redactor.is_sensitive_name(&key)
-                || !self.redactor.redact_text(&key).records.is_empty()
-            {
+            } else if self.redactor.is_some_and(|redactor| {
+                redactor.is_sensitive_name(&key) || !redactor.redact_text(&key).records.is_empty()
+            }) {
                 self.result.redacted = true;
                 map.next_value_seed(DepthLimitedIgnoredSeed {
                     depth: self.path.len() + 1,

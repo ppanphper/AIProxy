@@ -4,20 +4,24 @@ import type { SessionDetail } from "@aiproxy/shared-types";
 import { type QueryClient } from "@tanstack/react-query";
 
 import { useI18n } from "@/i18n";
-import { downloadTextFile } from "@/lib/download";
 import { pickAndReadHarFile } from "@/services/commands";
 import { upsertImportedSessions } from "@/features/sessions/imported-sessions.store";
-import { upsertSessionSummary } from "@/features/sessions/session-cache.helpers";
 import {
-  buildHarArchive,
+  invalidateSessionsDerivedCaches,
+  SESSIONS_QUERY_KEY,
+  upsertSessionSummary,
+} from "@/features/sessions/session-cache.helpers";
+import { useSessionContainerStore } from "@/features/sessions/session-container.store";
+import {
   buildHarExportFilename,
-  loadSessionDetailsBatched,
+  exportHarSessions,
 } from "@/features/sessions/session-export.helpers";
 import { HarImportError, parseHarArchive } from "@/features/sessions/session-import.helpers";
 import {
   type SessionExportDialogScope,
   type SessionExportHostScope,
 } from "@/features/sessions/components/SessionExportDialog";
+import { SESSION_DETAIL_QUERY_KEY } from "@/features/sessions/use-session-detail";
 
 export interface SessionImportExportState {
   exportDialogOpen: boolean;
@@ -60,11 +64,13 @@ export function useSessionImportExport({
 
   const handleExportSession = useCallback(
     (session: SessionSummary) => {
-      void exportSessionsAsHar(
-        queryClient,
-        [session],
-        buildHarExportFilename("request", session.host),
-      ).catch((error) => {
+      // P1-6: export goes through the bounded HAR pipeline (batched detail
+      // hydration without raw/base64 duplication and without populating the
+      // Query cache) instead of retaining the whole archive in QueryClient.
+      void exportHarSessions([session], {
+        fileName: buildHarExportFilename("request", session.host),
+        ...withCachedInitialDetails(queryClient, [session]),
+      }).catch((error) => {
         setImportSnackbarMessage(
           error instanceof Error ? error.message : t("common.errors.unexpected"),
         );
@@ -75,13 +81,14 @@ export function useSessionImportExport({
 
   const handleExportSessions = useCallback(
     (sessions: SessionSummary[]) => {
-      void exportSessionsAsHar(queryClient, sessions, buildHarExportFilename("sessions")).catch(
-        (error) => {
-          setImportSnackbarMessage(
-            error instanceof Error ? error.message : t("common.errors.unexpected"),
-          );
-        },
-      );
+      void exportHarSessions(sessions, {
+        fileName: buildHarExportFilename("sessions"),
+        ...withCachedInitialDetails(queryClient, sessions),
+      }).catch((error) => {
+        setImportSnackbarMessage(
+          error instanceof Error ? error.message : t("common.errors.unexpected"),
+        );
+      });
     },
     [queryClient, t],
   );
@@ -95,11 +102,10 @@ export function useSessionImportExport({
   const handleExportHost = useCallback(
     (host: string) => {
       const hostSessions = visibleSessions.filter((s) => s.host === host);
-      void exportSessionsAsHar(
-        queryClient,
-        hostSessions,
-        buildHarExportFilename("host", host),
-      ).catch((error) => {
+      void exportHarSessions(hostSessions, {
+        fileName: buildHarExportFilename("host", host),
+        ...withCachedInitialDetails(queryClient, hostSessions),
+      }).catch((error) => {
         setImportSnackbarMessage(
           error instanceof Error ? error.message : t("common.errors.unexpected"),
         );
@@ -112,6 +118,11 @@ export function useSessionImportExport({
     (details: SessionDetail[]) => {
       if (details.length === 0) return;
 
+      // An import changes the active session set: reject pre-import list
+      // snapshots, cancel any in-flight list request and clear cached insights
+      // before writing the new sessions into the caches.
+      invalidateSessionsDerivedCaches(queryClient);
+
       const evictedIds = upsertImportedSessions(details);
       const evicted = new Set(evictedIds);
       // Sessions evicted by the memory cap must not stay in the list, the
@@ -119,7 +130,14 @@ export function useSessionImportExport({
       // or exporting them fails (P2-26). Only retained details are surfaced.
       const retained = details.filter((detail) => !evicted.has(detail.id));
 
-      queryClient.setQueryData<SessionSummary[]>(["sessions"], (current = []) => {
+      if (evictedIds.length > 0) {
+        // Drop evicted summaries from the container store too. The store
+        // adjusts any selection that pointed at an evicted session, so no
+        // ghost row without a detail remains in the visible tree.
+        useSessionContainerStore.getState().removeSummaries(evictedIds);
+      }
+
+      queryClient.setQueryData<SessionSummary[]>(SESSIONS_QUERY_KEY, (current = []) => {
         let next = current;
         for (const detail of retained) {
           next = upsertSessionSummary(next, detail.summary);
@@ -180,6 +198,11 @@ export function useSessionImportExport({
               t("sessionsImport.messages.invalidUrl", { index: index ?? "1" }),
             );
             break;
+          case "bodyTooLarge":
+            setImportSnackbarMessage(
+              t("sessionsImport.messages.bodyTooLarge", { index: index ?? "1" }),
+            );
+            break;
         }
         return;
       }
@@ -207,18 +230,20 @@ export function useSessionImportExport({
   };
 }
 
-/** Shared helper — kept module-private because it needs QueryClient. */
-async function exportSessionsAsHar(
+/**
+ * Details already held in the query cache (for example the selected frame or
+ * a pending composed frame with no backend row) are passed to the exporter as
+ * one-shot seeds. The exporter reads them without writing hydrated bodies
+ * back, so suspended/partial cached entries keep working instead of failing
+ * with SESSION_NOT_FOUND.
+ */
+function withCachedInitialDetails(
   queryClient: QueryClient,
   sessions: SessionSummary[],
-  filename: string,
-) {
-  if (sessions.length === 0) return;
-  const details = await loadSessionDetailsBatched(queryClient, sessions);
-  await downloadTextFile(
-    filename,
-    JSON.stringify(buildHarArchive(details), null, 2),
-    "application/json",
-    { revealInFolder: true },
-  );
+): { initialDetails?: SessionDetail[] } {
+  const initialDetails = sessions.flatMap((session) => {
+    const detail = queryClient.getQueryData<SessionDetail>([SESSION_DETAIL_QUERY_KEY, session.id]);
+    return detail && detail.id === session.id && detail.summary ? [detail] : [];
+  });
+  return initialDetails.length > 0 ? { initialDetails } : {};
 }

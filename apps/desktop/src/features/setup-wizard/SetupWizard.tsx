@@ -1,5 +1,4 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { DEFAULT_PROXY_PORT } from "@aiproxy/shared-types";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import {
   Dialog,
@@ -15,6 +14,7 @@ import { useNavigate } from "react-router-dom";
 
 import { CertificateErrorGuidance } from "@/components/shared/CertificateErrorGuidance";
 import { mapCertificateError } from "@/features/certificate-center/error-guidance";
+import { certificateTrustError, resolveCertificateTrustState } from "@/lib/certificate-trust";
 import {
   useCertificateStatus,
   useGenerateRootCertificate,
@@ -25,7 +25,6 @@ import {
   useEnableSystemProxy,
   useProxyStatus,
   useStartProxy,
-  useStopProxy,
 } from "@/features/proxy-status/use-proxy-status";
 import { useSessions } from "@/features/sessions/use-sessions";
 import { useI18n } from "@/i18n";
@@ -73,7 +72,6 @@ export function SetupWizard() {
   });
   const { data: proxyStatus } = useProxyStatus();
   const startProxyMutation = useStartProxy();
-  const stopProxyMutation = useStopProxy();
   const enableSystemMutation = useEnableSystemProxy();
   const startDefaults = useProxyStartDefaults();
   const { data: sessions = [] } = useSessions();
@@ -88,7 +86,10 @@ export function SetupWizard() {
   // surfacing recovery actions (back / reopen installer / open certificates).
   const [verifyTrustStuck, setVerifyTrustStuck] = useState(false);
 
-  const certTrusted = !!certStatus?.trusted;
+  const trustState = resolveCertificateTrustState(certStatus);
+  const certTrustCheckFailed = trustState === "unknown";
+  const certTrustError = certificateTrustError(certStatus);
+  const certTrusted = trustState === "trusted";
   const hasFirstTraffic = sessions.length > 0;
 
   // Open the modal for a fresh user who hasn't completed/dismissed and isn't yet
@@ -113,7 +114,9 @@ export function SetupWizard() {
 
   // Verify-trust step: poll certificate status until trusted, then advance.
   useEffect(() => {
-    if (activeStep !== "verifyTrust" || certTrusted) {
+    // Unknown trust is a failed probe, not a transient "not trusted yet":
+    // wait for an explicit Retry instead of re-running the failing probe.
+    if (activeStep !== "verifyTrust" || certTrusted || certTrustCheckFailed) {
       return undefined;
     }
 
@@ -122,7 +125,7 @@ export function SetupWizard() {
     }, 2000);
 
     return () => window.clearInterval(interval);
-  }, [activeStep, certTrusted, refetchCertStatus]);
+  }, [activeStep, certTrusted, certTrustCheckFailed, refetchCertStatus]);
 
   useEffect(() => {
     if (activeStep === "verifyTrust" && certTrusted) {
@@ -134,14 +137,16 @@ export function SetupWizard() {
   // this is the most common place new users get stuck (wrong store, skipped
   // trust toggle, etc.). Resets whenever we leave the step or trust appears.
   useEffect(() => {
-    if (activeStep !== "verifyTrust" || certTrusted) {
+    // An unverifiable probe must not surface "Still not trusted? / Reopen
+    // installer" recovery guidance (O-2); the step surfaces the reason + Retry.
+    if (activeStep !== "verifyTrust" || certTrusted || certTrustCheckFailed) {
       setVerifyTrustStuck(false);
       return undefined;
     }
 
     const timeout = window.setTimeout(() => setVerifyTrustStuck(true), 15_000);
     return () => window.clearTimeout(timeout);
-  }, [activeStep, certTrusted]);
+  }, [activeStep, certTrusted, certTrustCheckFailed]);
 
   // Reopen the wizard on demand from the Help menu. The first-run auto-open
   // gate (shouldShowWizard) never fires for a returning user who is already
@@ -190,6 +195,7 @@ export function SetupWizard() {
   };
 
   const handleStartProxy = () => {
+    if (!startDefaults) return;
     setActionError(null);
     // The wizard's whole point is HTTPS capture, so always start with SSL on.
     startProxyMutation.mutate(
@@ -204,14 +210,10 @@ export function SetupWizard() {
   // SSL-decryption step recovery: restart the proxy with SSL on. Used when the
   // proxy was started elsewhere as HTTP-only (e.g. a non-default workspace).
   const handleEnableSsl = async () => {
+    if (!startDefaults) return;
     setActionError(null);
-    // Prefer the live active workspace over startDefaults — they usually match,
-    // but during a transient workspace/status load they may diverge.
-    const workspaceId = proxyStatus?.activeWorkspaceId ?? startDefaults.workspaceId;
     try {
-      if (proxyStatus?.running) {
-        await stopProxyMutation.mutateAsync(workspaceId);
-      }
+      // The native start command preflights TLS before replacing the listener.
       await startProxyMutation.mutateAsync({ ...startDefaults, enableSsl: true });
       goNext();
     } catch (error) {
@@ -228,7 +230,8 @@ export function SetupWizard() {
   };
 
   const handleManualProxy = () => {
-    acknowledgeManualProxy(startDefaults.port ?? DEFAULT_PROXY_PORT, startDefaults.workspaceId);
+    if (!startDefaults) return;
+    acknowledgeManualProxy(startDefaults.port, startDefaults.workspaceId);
     goNext();
   };
 
@@ -308,6 +311,8 @@ export function SetupWizard() {
           <SetupWizardStepContent
             step={activeStep}
             certTrusted={certTrusted}
+            certTrustCheckFailed={certTrustCheckFailed}
+            certTrustError={certTrustError}
             certGenerated={!!certStatus?.certPath}
             proxyRunning={!!proxyStatus?.running}
             proxySatisfied={progress.proxySatisfied}
@@ -317,13 +322,17 @@ export function SetupWizard() {
             generating={generateMutation.isPending}
             openingInstaller={installMutation.isPending}
             startingProxy={startProxyMutation.isPending}
+            workspaceReady={!!startDefaults}
             enablingSystem={enableSystemMutation.isPending}
-            enablingSsl={stopProxyMutation.isPending || startProxyMutation.isPending}
+            enablingSsl={startProxyMutation.isPending}
             sslEnabled={!!proxyStatus?.sslEnabled}
             onGenerate={handleGenerate}
             onOpenInstaller={handleOpenInstaller}
             onInstalled={goNext}
             onStartProxy={handleStartProxy}
+            onRetryTrustCheck={() => {
+              void refetchCertStatus();
+            }}
             onEnableSsl={handleEnableSsl}
             onEnableSystemProxy={handleEnableSystemProxy}
             onManualProxy={handleManualProxy}

@@ -8,23 +8,18 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
   Paper,
   Stack,
+  Switch,
   Typography,
 } from "@mui/material";
-import { type QueryClient, useQueryClient } from "@tanstack/react-query";
-import { downloadTextFile } from "@/lib/download";
 import type { ExportScope, SessionDetail, SessionSummary } from "@aiproxy/shared-types";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "@/i18n";
-import { ensureSessionDetailContent } from "@/features/sessions/session-detail-content";
-import { SESSION_DETAIL_QUERY_KEY } from "@/features/sessions/use-session-detail";
-import {
-  buildHarArchive,
-  loadSessionDetailsBatched,
-  DEFAULT_EXPORT_CONTENT_OPTIONS,
-} from "../session-export.helpers";
+import { decodeSessionProtobuf } from "@/services/commands";
+import { exportHarSessions } from "../session-export.helpers";
 
 export type SessionExportDialogScope = ExportScope | "host";
 export type SessionExportHostScope = {
@@ -54,11 +49,32 @@ export function SessionExportDialog({
   selectedSessionDetail,
 }: Props) {
   const { t } = useI18n();
-  const queryClient = useQueryClient();
   const [scope, setScope] = useState<SessionExportDialogScope>(
     initialScope ?? (selectedSession ? "selected" : "filtered"),
   );
   const [isExporting, setIsExporting] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const activeExport = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setIsExporting(false);
+      setIsSaving(false);
+    }
+    return () => {
+      activeExport.current?.abort();
+      activeExport.current = null;
+    };
+  }, [open]);
+
+  function handleClose() {
+    if (isSaving) return;
+    activeExport.current?.abort();
+    activeExport.current = null;
+    setIsExporting(false);
+    onClose();
+  }
+  const [includeProtobufDecoded, setIncludeProtobufDecoded] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<string>();
   const [errorMessage, setErrorMessage] = useState<string>();
 
@@ -77,6 +93,7 @@ export function SessionExportDialog({
     );
     setFeedbackMessage(undefined);
     setErrorMessage(undefined);
+    setIncludeProtobufDecoded(false);
   }, [hostScope, initialScope, open, selectedSession]);
 
   const scopeCount = useMemo(() => {
@@ -102,38 +119,57 @@ export function SessionExportDialog({
   ]);
 
   async function handleExport() {
+    if (activeExport.current) return;
+    const controller = new AbortController();
+    activeExport.current = controller;
     setErrorMessage(undefined);
     setFeedbackMessage(undefined);
     setIsExporting(true);
 
     try {
-      const details = await loadDetailsForScope({
+      const sessions = resolveExportScopeSessions({
         allSessions,
         filteredSessions,
-        queryClient,
         scope,
         selectedSession,
-        selectedSessionDetail,
         ...(hostScope ? { hostScope } : {}),
       });
-
-      await downloadTextFile(
-        `aiproxy-sessions-${Date.now()}.har`,
-        JSON.stringify(buildHarArchive(details), null, 2),
-        "application/json",
-        { revealInFolder: true },
-      );
+      // P1-6: shared bounded exporter — batches detail hydration, requests one
+      // body representation per direction, drops each batch after serializing
+      // it, and never writes the export bodies into the Query cache.
+      await exportHarSessions(sessions, {
+        signal: controller.signal,
+        onSaving: () => setIsSaving(true),
+        fileName: `aiproxy-sessions-${Date.now()}.har`,
+        // The selected preview may already hold the full detail (or be a
+        // pending composed frame with no backend row yet). Seed it locally
+        // one-shot so the export neither refetches nor loses those bytes.
+        ...(scope === "selected" &&
+        selectedSession &&
+        selectedSessionDetail?.id === selectedSession.id
+          ? { initialDetails: [selectedSessionDetail] }
+          : {}),
+        includeProtobufDecoded,
+        ...(includeProtobufDecoded ? { decodeProtobuf: decodeSessionProtobuf } : {}),
+      });
+      if (controller.signal.aborted) return;
       setFeedbackMessage(t("sessionsExport.messages.exportedHar"));
       onClose();
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : t("common.errors.unexpected"));
+      if (!controller.signal.aborted) {
+        setErrorMessage(error instanceof Error ? error.message : t("common.errors.unexpected"));
+      }
     } finally {
-      setIsExporting(false);
+      if (activeExport.current === controller) {
+        activeExport.current = null;
+        setIsExporting(false);
+        setIsSaving(false);
+      }
     }
   }
 
   return (
-    <Dialog fullWidth maxWidth="md" open={open} onClose={onClose}>
+    <Dialog fullWidth maxWidth="md" open={open} onClose={handleClose}>
       <DialogTitle>{t("sessionsExport.title")}</DialogTitle>
       <DialogContent>
         <Stack spacing={3} sx={{ pt: 1 }}>
@@ -203,6 +239,31 @@ export function SessionExportDialog({
             })}
           </Alert>
 
+          <Stack spacing={1}>
+            <FormControlLabel
+              control={
+                <Switch
+                  size="small"
+                  checked={includeProtobufDecoded}
+                  onChange={(event) => setIncludeProtobufDecoded(event.target.checked)}
+                />
+              }
+              label={
+                <Typography variant="body2">
+                  {t("sessionsExport.includeProtobufDecoded")}
+                </Typography>
+              }
+            />
+            <Typography variant="body2" color="text.secondary">
+              {t("sessionsExport.includeProtobufDecodedDescription")}
+            </Typography>
+            {includeProtobufDecoded ? (
+              <Alert severity="warning" variant="outlined">
+                {t("sessionsExport.includeProtobufDecodedWarning")}
+              </Alert>
+            ) : null}
+          </Stack>
+
           {feedbackMessage ? (
             <Alert severity="success" variant="outlined">
               {feedbackMessage}
@@ -217,13 +278,15 @@ export function SessionExportDialog({
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2 }}>
-        <Button onClick={onClose}>{t("common.actions.cancel")}</Button>
+        <Button disabled={isSaving} onClick={handleClose}>
+          {t("common.actions.cancel")}
+        </Button>
         <Button
           variant="contained"
           onClick={handleExport}
           disabled={scopeCount === 0 || isExporting}
         >
-          {t("sessionsExport.exportHar")}
+          {isSaving ? t("sessionsExport.saving") : t("sessionsExport.exportHar")}
         </Button>
       </DialogActions>
     </Dialog>
@@ -330,42 +393,17 @@ function SessionScopePreview({ session }: { session: SessionSummary }) {
   );
 }
 
-async function loadDetailsForScope(props: {
+export function resolveExportScopeSessions(props: {
   allSessions: SessionSummary[];
   filteredSessions: SessionSummary[];
   hostScope?: SessionExportHostScope;
-  queryClient: QueryClient;
   scope: SessionExportDialogScope;
   selectedSession: SessionSummary | undefined;
-  selectedSessionDetail: SessionDetail | undefined;
-}) {
-  const {
-    allSessions,
-    filteredSessions,
-    hostScope,
-    queryClient,
-    scope,
-    selectedSession,
-    selectedSessionDetail,
-  } = props;
+}): SessionSummary[] {
+  const { allSessions, filteredSessions, hostScope, scope, selectedSession } = props;
 
   if (scope === "selected") {
-    if (!selectedSession) {
-      return [];
-    }
-
-    if (selectedSessionDetail && selectedSessionDetail.id === selectedSession.id) {
-      queryClient.setQueryData(
-        [SESSION_DETAIL_QUERY_KEY, selectedSession.id],
-        selectedSessionDetail,
-      );
-    }
-
-    return [
-      await ensureSessionDetailContent(queryClient, selectedSession.id, {
-        ...DEFAULT_EXPORT_CONTENT_OPTIONS,
-      }),
-    ];
+    return selectedSession ? [selectedSession] : [];
   }
 
   const summaries =
@@ -375,5 +413,5 @@ async function loadDetailsForScope(props: {
         ? filteredSessions
         : allSessions;
 
-  return loadSessionDetailsBatched(queryClient, summaries);
+  return summaries;
 }

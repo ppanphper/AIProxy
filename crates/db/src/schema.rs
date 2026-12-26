@@ -177,6 +177,8 @@ CREATE TABLE IF NOT EXISTS session_details (
     h2_stream_id       INTEGER DEFAULT NULL,
     via_upstream_proxy INTEGER DEFAULT NULL,
     failure_message    TEXT DEFAULT NULL,
+    request_body_state TEXT DEFAULT NULL,
+    response_body_state TEXT DEFAULT NULL,
     FOREIGN KEY (session_summary_id) REFERENCES session_summaries(id) ON DELETE CASCADE
 );
 -- M7: every sibling child table of session_summaries has an index on its FK
@@ -185,6 +187,36 @@ CREATE TABLE IF NOT EXISTS session_details (
 -- cascade-delete path (DELETE ... WHERE session_summary_id IN (...)) both
 -- full-scanned it on large DBs.
 CREATE INDEX IF NOT EXISTS idx_session_details_session ON session_details(session_summary_id);
+
+-- Protobuf descriptor sets are global to the data directory and deduplicated
+-- by the SHA-256 of their raw FileDescriptorSet bytes. Session bindings store
+-- the confirmed type for one session direction and are cleaned up together
+-- with either parent (session or descriptor set).
+CREATE TABLE IF NOT EXISTS protobuf_descriptor_sets (
+    id               TEXT NOT NULL PRIMARY KEY,
+    name             TEXT NOT NULL,
+    file_name        TEXT NOT NULL,
+    sha256           TEXT NOT NULL UNIQUE,
+    size_bytes       INTEGER NOT NULL DEFAULT 0,
+    descriptor_bytes BLOB NOT NULL,
+    created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS protobuf_session_bindings (
+    session_id        TEXT NOT NULL,
+    part              TEXT NOT NULL CHECK (part IN ('request', 'response')),
+    descriptor_set_id TEXT NOT NULL,
+    descriptor_sha256 TEXT NOT NULL,
+    message_type      TEXT NOT NULL,
+    service_name      TEXT,
+    method_name       TEXT,
+    confirmed_at      TEXT NOT NULL,
+    PRIMARY KEY (session_id, part),
+    FOREIGN KEY (session_id) REFERENCES session_summaries(id) ON DELETE CASCADE,
+    FOREIGN KEY (descriptor_set_id) REFERENCES protobuf_descriptor_sets(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_protobuf_session_bindings_descriptor
+    ON protobuf_session_bindings(descriptor_set_id);
 
 CREATE TABLE IF NOT EXISTS ws_messages (
     id              TEXT NOT NULL PRIMARY KEY,
@@ -475,16 +507,42 @@ CREATE TABLE IF NOT EXISTS automation_verifications (
 );
 CREATE INDEX IF NOT EXISTS idx_automation_verifications_experiment
     ON automation_verifications(experiment_id, created_at);
+
+CREATE TABLE IF NOT EXISTS capture_runs (
+    id          TEXT NOT NULL PRIMARY KEY,
+    status      TEXT NOT NULL,
+    started_at  TEXT NOT NULL,
+    ready_at    TEXT,
+    ended_at    TEXT,
+    proxy_url   TEXT,
+    stop_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_capture_runs_status
+    ON capture_runs(status, started_at);
+
+CREATE TABLE IF NOT EXISTS capture_run_sessions (
+    session_id TEXT NOT NULL PRIMARY KEY,
+    run_id     TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES session_summaries(id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id) REFERENCES capture_runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_capture_run_sessions_run
+    ON capture_run_sessions(run_id);
 ";
 
 pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(CREATE_TABLES)
         .map_err(|e| DbError::query("create tables", e))?;
 
+    // SQLite matches expression indexes by syntax. Replace the legacy index
+    // only after the corrected fractional-second expression is indexed.
     let request_time = crate::test_timelines::REQUEST_TIME_SQL;
     conn.execute_batch(&format!(
-        "CREATE INDEX IF NOT EXISTS idx_session_summaries_timeline ON session_summaries({request_time}, id)"
-    )).map_err(|e| DbError::query("index request start times for test timelines", e))?;
+        "CREATE INDEX IF NOT EXISTS idx_session_summaries_timeline_v2
+             ON session_summaries({request_time}, id);
+         DROP INDEX IF EXISTS idx_session_summaries_timeline;"
+    ))
+    .map_err(|e| DbError::query("index request start times for test timelines", e))?;
 
     // Historical column migrations. All use the strict helper that ignores
     // only the idempotent "duplicate column name" error and propagates
@@ -562,6 +620,21 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
         conn,
         "session_details",
         "failure_message",
+        "TEXT DEFAULT NULL",
+    )?;
+    // Per-direction body capture state: empty / present / dropped. NULL means
+    // "not recorded" (pending records and rows written before this column
+    // existed), which callers must not confuse with a confirmed empty body.
+    migrate_add_column(
+        conn,
+        "session_details",
+        "request_body_state",
+        "TEXT DEFAULT NULL",
+    )?;
+    migrate_add_column(
+        conn,
+        "session_details",
+        "response_body_state",
         "TEXT DEFAULT NULL",
     )?;
     // Case markers gained optional metadata for batch regression pairing.
@@ -1076,6 +1149,8 @@ mod tests {
             "dns_mappings",
             "map_rules",
             "map_runs",
+            "protobuf_descriptor_sets",
+            "protobuf_session_bindings",
             "script_run_entries",
             "script_runs",
             "script_rules",

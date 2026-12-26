@@ -101,8 +101,11 @@ pub fn evaluate_offline(
         });
     }
     let headers = build_upstream_headers_from_entries(&request_headers)?;
+    let body_size_bytes = body.len();
     let mut request = ParsedProxyRequest {
         body,
+        body_size_bytes,
+        body_truncated: false,
         client_address: None,
         headers,
         host: url
@@ -205,6 +208,7 @@ fn response_from_input(input: OfflineResponseInput) -> Result<UpstreamResponse, 
         response_headers: headers,
         response_read_ms: 0,
         spooled_response_path: None,
+        trailers: None,
         status_code,
         tls_ms: None,
         waiting_ms: 0,

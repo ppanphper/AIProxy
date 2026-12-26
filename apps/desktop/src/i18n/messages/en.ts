@@ -1,5 +1,9 @@
 export const enMessages = {
   common: {
+    notices: {
+      workspaceSwitched:
+        "The active workspace changed. Workspace-scoped drafts and selections were reset.",
+    },
     actions: {
       add: "Add",
       addHeader: "Add Header",
@@ -183,6 +187,7 @@ export const enMessages = {
     certStage: {
       notInstalled: "Certificate: not installed",
       installedNotTrusted: "Certificate: not trusted",
+      trustCheckFailed: "Certificate: trust unverified",
       trustedProxyDown: "Trusted · start proxy",
       trustedEnableSsl: "Trusted · enable SSL decryption",
       trustedNoRouting: "Trusted · enable proxy routing",
@@ -336,6 +341,39 @@ export const enMessages = {
       bulkGrantMessage:
         "This sets {{count}} currently available capabilities to Always allow: {{permissions}}. It only fills the draft; you must still save, and the high-risk confirmation appears again when you do.",
       bulkGrantTitle: "Enable all available capabilities?",
+      batchUpdateConfirmAction: "Update all",
+      batchUpdateConfirmMessage:
+        "AIProxy will update the MCP config and install or update the managed Skill for: {{clients}}. Existing config files are backed up first, custom Skills are not overwritten, and permissions stay unchanged.",
+      batchUpdateConfirmTitle: "Update {{count}} clients?",
+      batchUpdateItemFailed: "{{client}}: update failed: {{message}}",
+      batchUpdateItemSkillFailed:
+        "{{client}}: config updated, but Skill update failed: {{message}}",
+      batchUpdateItemSkillSkipped:
+        "{{client}}: config updated, but the custom Skill was not overwritten — reconnect and confirm the overwrite",
+      batchUpdateItemUpdated: "{{client}}: updated",
+      batchUpdateItemUpToDate: "{{client}}: already up to date",
+      batchUpdateResultFailedTitle: "Batch update did not complete",
+      batchUpdateResultPartialTitle: "Update finished with items needing attention",
+      batchUpdateResultSuccessTitle: "All clients updated",
+      batchUpdateResultSummary: "{{updated}} updated, {{unfinished}} unfinished",
+      batchDisconnectAction: "Disconnect all ({{count}})",
+      batchDisconnectConfirmAction: "Disconnect all",
+      batchDisconnectConfirmMessage:
+        "AIProxy will remove the aiproxy MCP entry and delete the AIProxy-managed Skill for: {{clients}}. Existing config files are backed up first, and custom Skills are preserved.",
+      batchDisconnectConfirmTitle: "Disconnect {{count}} clients?",
+      batchDisconnectItemDisconnected: "{{client}}: disconnected",
+      batchDisconnectItemFailed: "{{client}}: disconnect failed: {{message}}",
+      batchDisconnectItemNotInstalled: "{{client}}: nothing to remove",
+      batchDisconnectItemSkillFailed:
+        "{{client}}: config removed, but Skill deletion failed: {{message}}",
+      batchDisconnectItemSkillSkipped: "{{client}}: config removed, custom Skill kept",
+      batchDisconnectProgress: "Disconnecting {{done}}/{{total}}...",
+      batchDisconnectResultFailedTitle: "Batch disconnect did not complete",
+      batchDisconnectResultPartialTitle: "Disconnect finished with items needing attention",
+      batchDisconnectResultSuccessTitle: "Selected clients disconnected",
+      batchDisconnectResultSummary: "{{processed}} processed, {{unfinished}} need attention",
+      updateAllAction: "Update all ({{count}})",
+      updateAllProgress: "Updating {{done}}/{{total}}...",
       advancedPermissions: "Advanced permissions",
       advancedPermissionsDescription: "Unredacted body access, redaction policy, and query limits",
       adjustPermissions: "Adjust permissions",
@@ -344,10 +382,10 @@ export const enMessages = {
         "Local Agent access is off, so the Agent cannot read or control traffic.",
       capabilitySummaryMore: "+{{count}} more",
       capabilitySummaryNoControl: "No control or automation capabilities",
-      capabilitySummaryNoRequest: "No temporary approval prompts",
+      capabilitySummaryNoRequest: "No temporary approval requests",
       capabilitySummaryNoRead: "No traffic data",
       capabilitySummaryReadLabel: "Can read",
-      capabilitySummaryRequestLabel: "Can request temporary access",
+      capabilitySummaryRequestLabel: "Temporary access",
       capabilitySummarySavedOnly:
         "This summary reflects saved settings. Unsaved changes are not active.",
       capabilitySummaryTitle: "Current Agent capabilities",
@@ -508,7 +546,7 @@ export const enMessages = {
       clientDescription:
         "Write the MCP configuration automatically, then install the shared AIProxy Skill.",
       clientsDescription:
-        "Each connection writes the MCP configuration and installs the shared Skill. Existing files are backed up first, and you can disconnect from the more menu later.",
+        "Choose a client to write the MCP config and install the Skill in one step; existing files are backed up.",
       clientsTitle: "Connect an Agent client",
       configWrittenSkillFailed:
         "MCP configuration was written to {{path}}, but the Skill could not be installed: {{message}}",
@@ -561,13 +599,15 @@ export const enMessages = {
       cursorHint:
         "Cursor reads user-level MCP servers from ~/.cursor/mcp.json. One-click setup merges the aiproxy entry for you; reload the Cursor window afterwards.",
       dataFlowNote:
-        "AIProxy never uploads captured traffic. Once an Agent reads it, that content is sent to the model provider you connected. Read access is conservative by default and control permissions start off. Enable only the permissions this task needs.",
+        "AIProxy never uploads captured traffic; once an Agent reads it, that content is sent to the model provider you connected. Enable only the permissions this task needs.",
       dataDirLabel: "Data directory",
       detectSensitiveValuesDescription:
         "Detect JWTs, emails, phone numbers, device IDs, addresses, and sensitive values even when the field name is unfamiliar.",
       detectSensitiveValuesLabel: "Detect sensitive values by format",
       description:
-        "Let local coding agents inspect captured traffic through MCP and grant permission-gated desktop control when needed.",
+        "Let local coding agents inspect captured traffic through MCP and assist debugging within the limits you allow.",
+      enabledStatusOff: "Off",
+      enabledStatusOn: "On",
       diagnostics: "Diagnostics",
       diagnosticsHint:
         "Ask your Agent to call diagnose_ai_proxy_issue to collect a bounded, redacted status and log summary with likely causes and fixes.",
@@ -617,14 +657,15 @@ export const enMessages = {
       overwriteMessage:
         "The file at {{path}} was not installed by AIProxy. Replacing it may discard custom instructions. Overwrite only if you reviewed the existing content.",
       overwriteTitle: "Overwrite custom Skill?",
-      permissionsDescription: "Control what the Agent can read. Changes take effect after saving.",
-      permissionsTitle: "Read permissions",
+      permissionsDescription:
+        "Control what the Agent can read and do. Changes take effect after saving.",
+      permissionsTitle: "Permission settings",
       capabilityModeAria: "{{capability}} permission policy",
       capabilityModeAlways: "Always allow",
       capabilityModeAsk: "Ask when requested",
       capabilityModeDeny: "Blocked",
       capabilityModeDescription:
-        "Every capability uses the same three states: Always allow runs without a prompt; Ask when requested shows a time-limited approval for a concrete action; Blocked rejects it outright.",
+        "Always allow runs immediately; Ask when requested shows a time-limited approval for a concrete action; Blocked rejects it outright.",
       rawBodiesWarning:
         "Raw body access exposes unredacted credentials and personal data to the Agent. Keep it off unless the task explicitly requires it.",
       rawBodiesEnabled: "Unredacted access on",
@@ -632,16 +673,16 @@ export const enMessages = {
       reconnect: "Reconnect",
       presetTitle: "Permission preset",
       presetDescription:
-        "Presets only fill the permission draft and do not save automatically. The first Custom selection copies Read-only analysis; manual changes then switch to Custom and preserve the latest combination.",
+        "Presets only update the draft and take effect after saving. Editing any permission switches to Custom.",
       presetCustom: "Custom",
       presetCustomDescription:
         "Adjust capabilities as needed. The first selection starts from Read-only analysis; later selections restore your latest custom combination.",
       presetReadOnly: "Read-only analysis (default)",
       presetReadOnlyDescription:
-        'Read session metadata and redacted bodies. Control, replay, and automation permissions stay off; reconnecting keeps existing "ask when requested" policies.',
+        "Read session metadata and redacted bodies. No control, replay, or automation permissions.",
       presetFullControl: "Full control",
       presetFullControlDescription:
-        "Enable every capability available in this release, including control, deletion, replay, automation, and unredacted bodies. Saving still requires the high-risk confirmation.",
+        "Enable every capability available in this release, including control, deletion, replay, and unredacted bodies. Saving still requires the high-risk confirmation.",
       grantActionLabel: "What the Agent wants to do",
       grantAllowFifteenMinutes: "Allow for 15 minutes",
       grantAllowOnce: "Allow once",
@@ -838,7 +879,7 @@ export const enMessages = {
     saving: "Saving...",
     http2Enabled: "HTTP/2 Support",
     http2EnabledDescription:
-      "Enable HTTP/2 protocol for captured connections. When disabled, all connections fall back to HTTP/1.1.",
+      "When off, the proxy uses HTTP/1.1 with both the client and the upstream server for intercepted HTTPS traffic.",
     sslEnabled: "SSL Enabled",
     runningHint: "Saving restarts the running proxy immediately.",
     stoppedHint: "Saved settings will be used the next time the proxy starts.",
@@ -926,6 +967,11 @@ export const enMessages = {
       "The proxy password is stored in plain text in this workspace's local database.",
   },
   composePage: {
+    protocolLabel: "Request protocol",
+    protocols: {
+      http: "HTTP",
+      grpc: "gRPC",
+    },
     bodyPlaceholder: "Request body (JSON, plain text, etc.)",
     configureHint: "Configure a request and click Send to see the response here.",
     copiedCurl: "Copied cURL",
@@ -997,6 +1043,73 @@ export const enMessages = {
     waiting: "Waiting",
     connect: "Connect",
     responseRead: "Response Read",
+    grpc: {
+      cancel: "Cancel call",
+      counts: "{{request}} requests · {{response}} responses",
+      decodeError: "The response message could not be decoded with the selected schema.",
+      descriptorDuplicate: "{{name}} is already imported.",
+      descriptorImported: "Imported {{name}}.",
+      descriptorLabel: "Descriptor set",
+      desktopOnly: "The interactive gRPC client is available only in the Tauri desktop app.",
+      directions: {
+        request: "Request",
+        response: "Response",
+      },
+      directNotice: "Direct local call. Not captured, persisted, exported, or sent to MCP.",
+      droppedEvents: "{{count}} older events are no longer shown in this live view.",
+      metadataTruncated:
+        "Only the first {{limit}} entries of each response header or trailer list are shown.",
+      duration: "{{ms}} ms",
+      empty: "Start a call to see its messages, headers, and status here.",
+      errorCode: "Client error: {{code}}",
+      finishedWithoutMessage: "The RPC finished successfully without a response message.",
+      halfClose: "End requests",
+      headers: "Response headers",
+      importDescriptor: "Import descriptor set",
+      importProto: "Import .proto source",
+      importingDescriptor: "Importing...",
+      importingProto: "Compiling .proto...",
+      listenerStarting: "Preparing the local event listener...",
+      messageHint: "Protobuf JSON for {{type}}. Unknown fields and type mismatches are rejected.",
+      streamMessageHint:
+        "Enter Protobuf JSON for {{type}} or leave blank to open the stream first. {} sends an empty message.",
+      messageHintNoType: "Select a descriptor set and RPC method before sending a message.",
+      messageLabel: "Message (Protobuf JSON)",
+      messageMeta: "Message #{{index}} · +{{ms}} ms · {{size}} bytes",
+      metadataHint:
+        "Optional custom metadata. Values for -bin names are Base64; Content-Type, TE, and grpc-* protocol headers are managed automatically.",
+      metadataLabel: "Metadata",
+      metadataName: "Name",
+      metadataValue: "Value",
+      methodLabel: "RPC method",
+      modes: {
+        bidi: "Bidirectional streaming",
+        clientStream: "Client streaming",
+        serverStream: "Server streaming",
+        unary: "Unary",
+      },
+      noDescriptors:
+        "No descriptor set is imported. Import a .pb / .protoset file or compile a .proto source to choose an RPC method.",
+      requestHint:
+        "Pick a descriptor method and send canonical Protobuf JSON. Client-streaming and bidirectional calls stay open until you end requests.",
+      requestTitle: "gRPC request",
+      responseIdle: "No active call",
+      responseTitle: "gRPC response",
+      sendMessage: "Send message",
+      startCall: "Start call",
+      starting: "Starting...",
+      status: {
+        cancelled: "Call cancelled",
+        failed: "RPC failed",
+        succeeded: "RPC succeeded",
+        transportFailed: "Call failed before receiving a gRPC status",
+      },
+      trailers: "Trailers",
+      urlHint:
+        "Enter the server origin only (http:// for h2c or https://); the RPC path comes from the selected method.",
+      urlLabel: "Server URL",
+      waitingResponse: "Requests closed. Waiting for response messages...",
+    },
   },
   rulesPage: {
     centerDescription:
@@ -1532,11 +1645,15 @@ export const enMessages = {
         windowsLocalMachine:
           "Admin PowerShell: Remove-Item -Path 'Cert:\\LocalMachine\\Root\\<thumbprint>'",
       },
-      partialTitle: "Certificate deleted; some trust stores could not be revoked automatically",
+      partialTitle: "Certificate removal needs attention",
+      fileErrorHint:
+        "Some root certificate files could not be deleted. Check file permissions and retry. {{error}}",
+      restartErrorHint:
+        "The HTTP-only proxy could not restart. Check the listening port and start the proxy again. {{error}}",
       systemProxyErrorHint:
         'The system proxy could not be handed back ({{error}}). Your machine may still be routed through AIProxy and HTTPS browsing will fail — turn off "System Proxy" from the status bar or Settings manually.',
       workspacePersistWarningHint:
-        "The certificate was removed and SSL was disabled for this run, but the workspace setting could not be saved ({{error}}). After restarting AIProxy, SSL interception may be enabled again without a valid certificate; turn SSL off again if needed.",
+        "The workspace could not save the SSL change ({{error}}). After restarting AIProxy, check that SSL interception is off.",
       removing: "Removing...",
       storeLabel: "{{store}}: {{error}}",
       successBody:
@@ -1545,7 +1662,11 @@ export const enMessages = {
     },
     description:
       "Prepare HTTPS decryption and platform trust flows before capturing secure traffic.",
-    guideTitle: "Installation Guide",
+    trustCheckFailedDetail:
+      "Could not verify certificate trust status: {{error}}. Retry the check; do not reinstall the certificate based on this failure alone.",
+    guideDescription:
+      "Install and trust the certificate on this platform; expand to view other platforms.",
+    guideTitle: "Install & Trust Guide",
     mobile: {
       adbClearProxyAction: "Clear Proxy via ADB",
       adbClearProxyErrorTitle: "ADB Proxy Clear Failed",
@@ -1605,11 +1726,19 @@ export const enMessages = {
       adbSuccessTitle: "Certificate Pushed, Settings Opened",
       android: "Android",
       androidEmulatorProxyHint:
-        'For Android Emulator capture, use "{{action}}" in Android Quick Actions without enabling the macOS system proxy.',
+        'For Android Emulator capture, use "{{action}}" in Desktop quick actions without enabling the macOS system proxy.',
       certQrHint:
         "Scan the QR code on your phone to download the root CA certificate, then follow the guide below to install it.",
+      certificateQrDescription:
+        "Scan the QR code on your phone to download the root certificate, then follow the platform steps below to install and trust it.",
+      certificateQrScanLabel: "Scan to download the root certificate",
+      certificateQrTitle: "Install root certificate",
+      connectProxyDescription:
+        "Put the phone and computer on the same Wi-Fi, then enter the address below in the phone's Wi-Fi proxy settings.",
+      connectProxyTitle: "Connect the proxy",
+      copyAction: "Copy",
+      copyCertificateUrl: "Copy Certificate URL",
       copyProxyAddress: "Copy Proxy Address",
-      downloadCertificate: "Download Certificate",
       httpOnlyBody:
         "SSL is disabled. Only plain HTTP traffic will be captured. Enable SSL to capture HTTPS traffic.",
       httpOnlyTitle: "HTTP Only",
@@ -1618,9 +1747,9 @@ export const enMessages = {
       interfaceLabel:
         "Multiple network addresses detected — switch to the one your phone can reach",
       verify: {
-        title: "Verify phone traffic",
+        title: "Verify traffic capture",
         description:
-          "After installing the certificate and setting the proxy, confirm the phone's traffic reaches AIProxy here.",
+          "After setup, open a web page on your phone to confirm its traffic reaches AIProxy.",
         idleBody:
           'Click "Start checking", then open any website on the phone — a new captured request means success.',
         proxyNotRunningHint: "The proxy is not running. Start it before verifying phone traffic.",
@@ -1637,20 +1766,25 @@ export const enMessages = {
           "Check whether the computer's firewall allows the proxy port.",
         ],
       },
-      networkInfo: "Network Information",
       noCertQr: "Start the proxy to generate the certificate download QR code.",
+      platformManualStepsLabel: "Manual setup steps",
+      platformQuickActionsLabel: "Desktop quick actions",
+      platformSetupDescription:
+        "Select your phone OS first. Use the desktop quick actions, or follow the manual steps.",
+      platformSetupTitle: "Finish setup for your device",
+      platformTabsLabel: "Choose device platform",
       proxyConfiguration: "Proxy Configuration",
       proxyNotRunningBody: "Start the proxy first, then configure your phone to connect to it.",
       proxyNotRunningTitle: "Proxy Not Running",
       proxyPort: "Proxy Port:",
+      proxyQrDescription: "Scan the QR code on your phone to configure the proxy address.",
+      proxyQrScanLabel: "Scan to configure proxy",
+      proxyQrTitle: "Configure proxy",
       quickActionsInfoAction: "Show quick action help",
       quickActionsInfoTitle: "Android Quick Action Notes",
       quickActionsDescription:
         "When an Android device is connected, use this area to set the proxy, clear it, and open the system certificate install flow through ADB.",
       quickActionsTitle: "Android Quick Actions",
-      sectionDescription: "Configure your phone to capture traffic through AIProxy.",
-      sectionTitle: "Mobile Capture Setup",
-      setupGuide: "Setup Guide",
       iosDeviceManualHint:
         "For physical iPhones, certificate install and proxy setup should still be done through Safari/profiles, Apple Configurator, or MDM rather than a local one-click command.",
       iosDeviceStepsTitle: "Physical iPhone or iPad",
@@ -1748,7 +1882,7 @@ export const enMessages = {
         "Restart the browser or target app on the device for the change to take effect.",
       ],
       hdcManualProxyBody:
-        "HarmonyOS NEXT does not provide an official hdc command for setting the global HTTP proxy. Configure the Wi-Fi proxy manually on a physical device, or configure the emulator's system network proxy, using the address below.",
+        "HarmonyOS NEXT does not provide an official hdc command for setting the global HTTP proxy. Configure the Wi-Fi proxy manually on a physical device, or configure the emulator's system network proxy, using the address shown above.",
       hdcManualProxyTitle: "Wi-Fi Proxy (manual)",
       hdcNoDevices:
         "No hdc devices found yet. Connect a HarmonyOS NEXT device, enable HDC debugging in Developer options, then refresh.",
@@ -1805,12 +1939,17 @@ export const enMessages = {
     },
     status: {
       certificatePath: "Certificate Path:",
-      description: "Root CA certificate state and trust status.",
+      copyCertificatePath: "Copy Certificate Path",
+      copyFingerprint: "Copy Fingerprint",
+      description:
+        "The root certificate enables HTTPS decryption; generate it and trust it on this machine to capture.",
       fingerprint: "Fingerprint:",
       platform: "Platform:",
       rootCertificate: "Root Certificate:",
       title: "Certificate Status",
       trusted: "Trusted:",
+      trustCheckFailed: "Unable to verify certificate trust",
+      trustUnverified: "Unverified",
       notGenerated: "Not Generated",
     },
     diagnostics: {
@@ -1844,6 +1983,7 @@ export const enMessages = {
         checking: "Checking...",
         ready: "Ready",
         pendingTrust: "Not trusted",
+        trustUnverified: "Trust unverified",
         notGenerated: "Not generated",
       },
       mobileCallout: {
@@ -1856,7 +1996,10 @@ export const enMessages = {
       generate: "Generate",
       trust: "Trust",
       ready: "Ready",
+      readyDetail: "HTTPS decryption available",
       readyHint: "Your certificate is generated and trusted. You can now capture HTTPS traffic.",
+      trustPending: "Confirm certificate trust first",
+      waitingTrust: "Complete the first two steps",
     },
     showOtherPlatforms: "Show other platforms",
     hideOtherPlatforms: "Hide other platforms",
@@ -1879,6 +2022,11 @@ export const enMessages = {
     batchSaveResponsesDone: "Saved {{count}} responses",
     batchSaveResponsesDoneWithFailures:
       "Saved {{count}} responses; {{failedCount}} failed (see the log for reasons)",
+    batchSaveResponsesDoneWithSkips:
+      "Saved {{count}} responses; skipped {{skippedCount}} binary or empty bodies — use Save Response Files for those",
+    saveResponseBinaryBody:
+      "This response has a binary body. Use Save Response Files or HAR export to keep its bytes.",
+    saveResponseNoBody: "This session has no response body to save.",
     clearOthersFailed: "Failed to clear the other sessions",
     clearSessionsConfirm:
       "This permanently deletes every captured session. This action cannot be undone.",
@@ -1948,6 +2096,22 @@ export const enMessages = {
   },
   comparePage: {
     diffText: {
+      protobufVisibleFieldsUnchanged: "Visible fields unchanged (omitted fields were not compared)",
+      protobufVisibleFieldsChanged: "Visible fields differ or coverage is incomplete",
+      protobufCoverageComplete: "Body coverage complete",
+      protobufCoveragePartial: "Body coverage partial: {{reasons}}",
+      protobufSchemaSame: "Same schema",
+      protobufSchemaDiffers: "Schema differs: {{differences}}",
+      protobufOmittedFields: "Omitted fields: {{count}} (not compared)",
+      protobufTerminationNotApplicable: "Not applicable",
+      protobufTerminationValid: "Termination valid (code {{code}})",
+      protobufTerminationAbsent: "Termination state absent",
+      protobufTerminationInvalid: "Termination invalid: {{reason}}",
+      protobufTerminationConflicting: "Termination conflicting: {{reason}}",
+      protobufPartialNote:
+        "Partial Protobuf comparison; equality is limited to visible fields and complete coverage.",
+      protobufNotConfirmed:
+        "Decoded fields are unavailable or the Protobuf type is not confirmed; decoded fields are not compared.",
       sections: {
         summary: "Summary",
         query: "Query",
@@ -2083,11 +2247,22 @@ export const enMessages = {
     },
     emptyCell: "(empty)",
     noneStatusCodes: "(none)",
+    protobufPartial:
+      "Some Protobuf frames were not compared (partial result): {{reasons}}. Missing fields are not evidence.",
+    protobufTypeUnconfirmed:
+      "A confirmed message type is required for Protobuf comparison. Confirm the type for both sessions first.",
+    protobufDecodeFailed: "Unable to decode the Protobuf payload for comparison.",
   },
   sessionsExport: {
+    saving: "Saving…",
     allDescription: "{{count}} captured sessions are ready for export.",
     exportHar: "Export HAR",
     filteredDescription: "{{count}} sessions match the current filters.",
+    includeProtobufDecoded: "Include decoded Protobuf results",
+    includeProtobufDecodedDescription:
+      "Adds confirmed decoded frames, gRPC status, and body coverage metadata to the HAR extension.",
+    includeProtobufDecodedWarning:
+      "Exported files will include decoded values and therefore sensitive data.",
     formats: {
       har: "HAR",
     },
@@ -2136,6 +2311,7 @@ export const enMessages = {
       "Load a HAR archive into the Sessions workspace so we can inspect and re-export captured traffic.",
     invalidFileType: "Please choose a .har file.",
     messages: {
+      bodyTooLarge: "Entry {{index}} has a body over the 64 MB import budget.",
       importedHar: "Imported {{count}} HAR entrie(s).",
       invalidEntry: "Entry {{index}} is missing a valid request method or URL.",
       invalidHar: "The selected file is not a valid HAR archive.",
@@ -2216,6 +2392,8 @@ export const enMessages = {
       drops: "Drops",
       delay: "Delay",
     },
+    statsScopeNote:
+      "Hits, drops, and delay are process-wide totals across all workspaces since the proxy started.",
     tabs: {
       profiles: "Profiles",
       rules: "Rules",
@@ -2301,6 +2479,15 @@ export const enMessages = {
     focusedHostsSummary: "Focused ({{count}})",
     ignoredHostsSummary: "Ignored ({{count}})",
     loading: "Loading captured sessions...",
+    marked: "Marked",
+    pinned: "Pinned",
+    sortLabel: "Sort requests within each group",
+    sort: {
+      capture: "Capture order",
+      newest: "Newest first",
+      duration: "Longest first",
+      size: "Largest first",
+    },
     pending: "Pending",
     resourceKinds: {
       cancelled: "Cancelled",
@@ -2321,6 +2508,9 @@ export const enMessages = {
     showAllSessions: "Show all sessions",
     stopIgnoringHost: "Stop ignoring {{host}}",
     tooltipPending: "{{method}} {{url}} · Pending",
+    tooltipWaiting:
+      "{{method}} {{url}} · Still waiting for a final result. The stream may be active.",
+    tooltipConnectionFailed: "{{method}} {{url}} · Connection failed",
     tooltipResolved: "{{method}} {{url}} · {{statusCode}} · {{kind}}",
     tooltipShortcuts: "↑/↓ navigate · ⌘/Ctrl+click multi-select",
     unknownHost: "<unknown>",
@@ -2426,6 +2616,7 @@ export const enMessages = {
         form: "Form",
         headers: "Headers",
         overview: "Overview",
+        protobuf: "Protobuf",
         query: "Query",
         raw: "Raw",
       },
@@ -2457,6 +2648,7 @@ export const enMessages = {
         jsonText: "JSON Text",
         overview: "Overview",
         preview: "Preview",
+        protobuf: "Protobuf",
         raw: "Raw",
         text: "Text",
         trailers: "Trailers",
@@ -2526,6 +2718,268 @@ export const enMessages = {
         "JSON body is too large for tree rendering right now. Use JSON Text or Raw to inspect the payload.",
       truncated:
         "JSON body was truncated during capture. Use JSON Text or Raw to inspect the partial payload.",
+    },
+    protobuf: {
+      availability: {
+        bodyUnavailable: "Unavailable",
+        label: "Body availability: {{value}}",
+        present: "Present",
+        provablyEmpty: "Confirmed empty",
+        reason: "Reason: {{reason}}",
+      },
+      bareProtobufHint:
+        "Bare Protobuf is never auto-detected. Choose and confirm a message type for this session.",
+      bodyEmpty: "No body content was sent.",
+      bindingsLoadFailed: "Failed to load session type bindings.",
+      bindingsRequired:
+        "No message type has been confirmed for this direction. Confirm a descriptor set and message type to decode fields.",
+      bodyReason: {
+        captureBodyDropped: "Body content was dropped by the capture budget.",
+        captureStateUnknown: "Body capture state is unknown for this legacy session.",
+      },
+      candidateLabel: "Unconfirmed preview (view only)",
+      candidateNotice:
+        "This decoding uses an unconfirmed candidate type. It is for viewing only and is not field evidence.",
+      confirmedType: "Confirmed type",
+      decoding: "Decoding...",
+      coverage: {
+        complete: "Body coverage is complete.",
+        decodedIndexes: "Decoded data frame indexes: {{indexes}}",
+        partial: "Partial result: coverage is incomplete. Do not treat missing fields as evidence.",
+        partialBadge: "Partial",
+        reasons: {
+          bodyUnavailable: "Body content is unavailable.",
+          captureTruncated: "Body was truncated during capture.",
+          decodeErrorFrames: "One or more frames failed to decode.",
+          decodeLimit: "The decode limit was reached.",
+          httpLayerUnresolved:
+            "Outer HTTP content encoding could not be resolved, so frames were not decoded.",
+          outputTruncated: "The output was truncated.",
+          unknownFields:
+            "The payload contains opaque fields not defined by the active descriptor, so it cannot be treated as a complete field comparison.",
+        },
+        title: "Body coverage",
+      },
+      error: {
+        code: "Error code: {{code}}",
+        title: "Failed to decode this session's Protobuf payload.",
+      },
+      errorHints: {
+        bodyTooLarge: "The body exceeds the local decode size limit.",
+        descriptorInvalid:
+          "The descriptor set is invalid or missing. Re-import it and confirm the type again.",
+        httpLayerUnresolved:
+          "The outer HTTP content encoding could not be resolved, so the payload was not decoded.",
+        notApplicable: "This session is not a Protobuf or gRPC payload.",
+        sessionNotCompleted:
+          "This session is not completed yet. Wait for its final details to be stored.",
+        unconfirmed:
+          "The requested type does not match the confirmed session binding. Confirm it first.",
+        protoCompileFailed:
+          "Could not compile the .proto source. Check its syntax, imports, and size limits.",
+        protoSourceInvalid:
+          "Select a local .proto source file; its imports must stay under the selected root directory.",
+      },
+      framing: {
+        bodyLayerSourceLabel: "Body layer source: {{source}}",
+        decodedTransportSize: "Decoded transport size: {{bytes}}",
+        kindLabel: "Framing: {{kind}}",
+        kinds: {
+          grpc: "gRPC",
+          grpcWebBinary: "gRPC-Web binary",
+          grpcWebText: "gRPC-Web text",
+          rawProtobuf: "Bare Protobuf",
+        },
+        layerSources: {
+          decoded: "Decoded",
+          identity: "No outer encoding",
+          undecoded: "Outer decoding failed",
+          unknown: "Unknown",
+        },
+        originalSize: "Original body size: {{bytes}}",
+        title: "Framing",
+      },
+      frames: {
+        compressed: "Compressed",
+        decodeError: "Frame decode failed",
+        emptyFramePlaceholder: "No decoded value",
+        errorCode: "Error code: {{code}}",
+        errorMessage: "Error message: {{message}}",
+        errorOffset: "Error offset: {{offset}}",
+        index: "Frame {{index}}",
+        kindData: "Data frame",
+        kindTrailer: "Trailer frame",
+        length: "Length {{value}}",
+        noFrames: "No frames were decoded.",
+        offset: "Offset {{value}}",
+        title: "Frames ({{count}})",
+        trailerPlaceholder: "Trailer frame — no decoded message",
+        uncompressed: "Not compressed",
+      },
+      hex: {
+        caption: "First 1 KiB of raw bytes, shown locally only.",
+        frameCaption: "Raw frame bytes (first 1 KiB).",
+        frameUnavailable:
+          "Hex preview is unavailable for this frame because its offset basis is not the captured body.",
+        hide: "Hide Hex Preview",
+        loadFailed: "Unable to load body bytes for the hex preview.",
+        loading: "Loading body bytes for hex preview...",
+        show: "Show Hex Preview",
+        truncated: "Truncated at 1 KiB",
+        unavailable: "No captured body bytes are available for a hex preview.",
+      },
+      incomplete:
+        "This session has not completed yet. Decoding becomes available after its final details are stored.",
+      live: {
+        all: "All {{count}}",
+        auto: "Match RPC path",
+        direction: "Filter gRPC frames by direction",
+        dropped: "{{count}} older frames have left the live buffer.",
+        elapsed: "+{{ms}} ms",
+        empty: "Waiting for the first complete gRPC frame…",
+        emptyDirection: "No frames in this direction in the live buffer.",
+        expired: "This frame has left the live buffer. Resume to see the latest frames.",
+        hidePreview: "Hide Preview",
+        hint: "Select a frame to pause the view and inspect its raw bytes locally.",
+        issues: {
+          frameTooLarge: "The payload exceeds the live preview limit.",
+          httpEncoding: "Live inspection does not support this outer HTTP encoding.",
+          invalidBase64: "The gRPC-Web text stream contains invalid Base64.",
+          invalidFrame: "The stream contains an invalid gRPC frame.",
+          truncatedFrame: "The stream ended with an incomplete frame.",
+        },
+        missingDescriptor: "Import or select a descriptor set that defines this RPC method.",
+        multipleMatches: "Several descriptor sets match this RPC. Select one to preview.",
+        pause: "Pause View",
+        paused: "View paused",
+        raw: "Payload in hex · Local only · May contain sensitive data",
+        request: "Requests {{count}}",
+        response: "Responses {{count}}",
+        resume: "Resume Live",
+        title: "Live gRPC",
+        unavailable:
+          "No live gRPC frames are available right now. Forwarding may not have started, a rule may be buffering the call, the live buffer may be full, or the proxy may have restarted or stopped.",
+        unavailableBytes: "Payload unavailable",
+        zeroBytes: "The frame has an empty payload.",
+      },
+      loadingBindings: "Loading session type bindings...",
+      manageAndConfirm: "Manage Descriptor Sets & Confirm Type",
+      manageDescriptors: "Manage Descriptor Sets",
+      manager: {
+        bindingsEmpty: "No types confirmed for this session yet.",
+        bindingsLoadFailed: "Failed to load session bindings.",
+        bindingsLoading: "Loading session bindings...",
+        bindingsTitle: "Session Direction Bindings",
+        chooseHint:
+          "Select a descriptor set and message type, then confirm for the current session direction.",
+        chooseTitle: "Choose Message Type",
+        confirmButton: "Confirm for This Session",
+        confirmFailed: "Failed to confirm message type.",
+        confirmSuccess: "Message type confirmed for this session.",
+        confirming: "Confirming...",
+        currentDirection: "Current direction: {{part}}",
+        deleteButton: "Delete",
+        deleteConfirmAction: "Delete Descriptor Set",
+        deleteConfirmMessage:
+          "Deleting this descriptor set invalidates every session binding that references it. Confirmed types will need to be reconfirmed.",
+        deleteConfirmTitle: "Delete “{{name}}”?",
+        deleteFailed: "Failed to delete descriptor set.",
+        deleteSuccess: "Descriptor set deleted.",
+        deleting: "Deleting...",
+        description:
+          "Import compiled descriptor sets (.pb or .protoset with imports included) or compile a local root .proto source, then confirm the message type for the current session direction.",
+        descriptorLabel: "Descriptor set",
+        descriptorPlaceholder: "Select a descriptor set",
+        descriptorsEmpty: "No descriptor sets imported yet.",
+        descriptorsLoadFailed: "Failed to load descriptor sets.",
+        descriptorsLoading: "Loading descriptor sets...",
+        descriptorsTitle: "Imported Descriptor Sets",
+        fields: {
+          fileName: "File",
+          files: "Files",
+          importedAt: "Imported",
+          messages: "Messages",
+          name: "Name",
+          services: "Services",
+          sha256: "SHA-256",
+          size: "Size",
+        },
+        importButton: "Import Descriptor Set",
+        importProtoButton: "Import .proto Source",
+        importDuplicate: "This descriptor set is already imported.",
+        importFailed: "Failed to import descriptor set.",
+        importSuccess: "Descriptor set imported.",
+        importing: "Importing...",
+        importingProto: "Compiling .proto...",
+        messageTypeLabel: "Message type",
+        messageTypePlaceholder: "Select a message type",
+        removeBinding: "Remove binding",
+        removeBindingFailed: "Failed to remove session binding.",
+        removeBindingSuccess: "Session binding removed.",
+        removingBinding: "Removing...",
+        title: "Protobuf Descriptor Sets",
+        typesEmpty: "This descriptor set contains no message types.",
+        typesLimit:
+          "This list is capped; refine the descriptor set if the message type is not shown.",
+        typesLoadFailed: "Failed to load message types.",
+        typesLoading: "Loading message types...",
+      },
+      previewCandidate: "Preview Unconfirmed Candidate",
+      resolution: {
+        ambiguous: "Ambiguous type",
+        candidate: "Unconfirmed preview (view only)",
+        confirmed: "Confirmed",
+        missingDescriptor: "Descriptor set missing",
+        missingType: "Message type missing",
+        unconfirmedType: "Type not confirmed",
+        unsupported: "Unsupported",
+      },
+      resolutionDescriptions: {
+        ambiguous:
+          "Multiple descriptor sets or methods match this RPC path. Confirm the message type for this session.",
+        missingDescriptor: "Import a descriptor set that contains this message type.",
+        missingType: "Select and confirm a message type for this session.",
+        unconfirmedType:
+          "The requested type does not match the confirmed session binding. Confirm it to decode fields.",
+        unsupported: "This payload cannot be decoded with the current descriptor set.",
+      },
+      selection: {
+        descriptorSet: "Descriptor set",
+        messageType: "Message type",
+        method: "Method",
+        parts: {
+          request: "Request",
+          response: "Response",
+        },
+        service: "Service",
+        sha256: "Descriptor SHA-256",
+        source: "Source",
+        title: "Type selection",
+        unavailableDescriptorSet: "Deleted or unavailable descriptor set",
+      },
+      status: {
+        absent: "Response status unknown: no trustworthy gRPC status was captured.",
+        conflicting:
+          "Conflicting gRPC status sources. This response cannot be treated as successful.",
+        details: "Status details: {{bytes}} bytes",
+        error: "RPC failed with grpc-status {{code}}.",
+        invalid:
+          "Invalid gRPC termination structure. This response cannot be treated as successful.",
+        message: "Status message: {{message}}",
+        name: "Status name: {{name}}",
+        ok: "RPC succeeded (grpc-status 0).",
+        reason: "Reason: {{reason}}",
+        source: "Source: {{source}}",
+        terminationLabel: "Termination evidence: {{trust}}",
+        title: "gRPC Status",
+      },
+      title: "Protobuf Decoding",
+      trust: {
+        absent: "Absent",
+        conflicting: "Conflicting",
+        invalid: "Invalid",
+        valid: "Valid",
+      },
     },
     sessionInspector: {
       bodyTruncatedWarning: "Body was truncated at 20MB. Full content was not captured.",
@@ -2607,6 +3061,10 @@ export const enMessages = {
   contextMenu: {
     addToIncludeList: "Add to Include list",
     clearOthers: "Clear Others",
+    pinSession: "Pin in Group",
+    unpinSession: "Unpin",
+    markSession: "Mark Request",
+    unmarkSession: "Unmark Request",
     compose: "Compose",
     copy: "Copy",
     copyAsCurl: "Copy cURL",
@@ -2641,6 +3099,8 @@ export const enMessages = {
   },
   websocket: {
     messagesTab: "Messages",
+    messagesListLabel: "WebSocket messages",
+    windowTrimmed: "Some messages were omitted to stay within the display limit.",
     directionAll: "All",
     directionSent: "Sent",
     directionReceived: "Received",
@@ -2666,9 +3126,16 @@ export const enMessages = {
     formatHex: "Hex",
     copyPayload: "Copy Payload",
     selectMessage: "Select a message to inspect",
+    filteredEmptyTitle: "No Messages Match the Filters",
+    filteredEmptyDescription:
+      "Try a different direction, opcode, or search term, or clear the filters.",
+    clearFilters: "Clear Filters",
     binaryHexUnavailable: "Binary payload ({{size}}) — hex view requires base64 support",
+    hexViewLimited:
+      "Large frame: hex view shows the first {{size}} ({{shownLines}} of {{totalLines}} lines). Copy still copies the full hex payload.",
     connectionActive: "Active",
     connectionClosed: "Closed",
+    connectionUnknown: "Unknown",
     connectionStatusTooltip: "Connection status: {{status}}",
     composeTitle: "Compose Message",
     sendToServer: "Send to Server",
@@ -2960,6 +3427,9 @@ export const enMessages = {
     changePort: "Change port",
   },
   mobilePreflight: {
+    detectingBody:
+      "The proxy address, QR code, and platform setup will appear once detection completes.",
+    detectingTitle: "Detecting local network addresses",
     title: "Finish these before capturing from a phone or emulator",
     gaps: {
       certGenerated: "Generate the root certificate",
@@ -2992,10 +3462,12 @@ export const enMessages = {
       throttling: "Throttling",
       breakpoints: "Breakpoints",
       mapRules: "Map (Local / Remote)",
+      streamingAndWorkspaceScope: "Streaming Responses & Workspace Scope",
       collectionsAndEnvironments: "Collections & Environments",
       compose: "Compose",
       insights: "Insights",
       sessionCompare: "Compare",
+      protobufGrpc: "Protobuf / gRPC Decoding",
       settings: "Settings",
       agentAccess: "Agent Access (MCP)",
     },
