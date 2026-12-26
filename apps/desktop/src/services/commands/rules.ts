@@ -432,25 +432,32 @@ export async function listScriptSessionTrace(sessionId: string): Promise<ScriptS
 
 const NO_SCRIPT_DECODERS: ScriptDecoders = { request: null, response: null };
 
-/** Which script rule (if any) can decode this message's request / response. */
-export async function findScriptDecoders(method: string, url: string): Promise<ScriptDecoders> {
+/** Which script rule (if any) in `workspaceId` can decode this message's request / response. */
+export async function findScriptDecoders(
+  method: string,
+  url: string,
+  workspaceId: string,
+): Promise<ScriptDecoders> {
   if (!isTauriRuntime()) {
     return NO_SCRIPT_DECODERS;
   }
 
   try {
-    const payload = await invoke<unknown>("find_script_decoders", { input: { method, url } });
+    const payload = await invoke<unknown>("find_script_decoders", {
+      input: { method, url, workspaceId },
+    });
     return parseScriptDecoders(payload);
   } catch (error) {
-    reportCommandFailure("find_script_decoders", error, { method, url });
+    reportCommandFailure("find_script_decoders", error, { method, url, workspaceId });
     throw coerceAppError(error);
   }
 }
 
-/** Run the matching decode hook on a captured body; `null` when none applies. */
+/** Run `workspaceId`'s matching decode hook on a captured body; `null` when none applies. */
 export async function decodeSessionBody(
   sessionId: string,
   stage: "request" | "response",
+  workspaceId: string,
 ): Promise<ScriptDecodeResult | null> {
   if (!isTauriRuntime()) {
     return null;
@@ -458,11 +465,11 @@ export async function decodeSessionBody(
 
   try {
     const payload = await invoke<unknown>("decode_session_body", {
-      input: { sessionId, stage },
+      input: { sessionId, stage, workspaceId },
     });
     return parseScriptDecodeResult(payload);
   } catch (error) {
-    reportCommandFailure("decode_session_body", error, { sessionId, stage });
+    reportCommandFailure("decode_session_body", error, { sessionId, stage, workspaceId });
     throw coerceAppError(error);
   }
 }

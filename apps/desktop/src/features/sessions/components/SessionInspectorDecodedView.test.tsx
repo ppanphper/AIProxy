@@ -85,7 +85,7 @@ describe("SessionInspectorDecodedView", () => {
     renderView();
 
     expect(await screen.findByText("name")).toBeInTheDocument();
-    expect(decodeSessionBody).toHaveBeenCalledWith("session-1", "response");
+    expect(decodeSessionBody).toHaveBeenCalledWith("session-1", "response", "default");
     expect(screen.getByRole("button", { name: "Tree" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText(/ShortMax decoder/)).toBeInTheDocument();
   });
@@ -238,7 +238,7 @@ describe("Decoded tab availability", () => {
 
     renderResponsePane();
     expect(await screen.findByRole("tab", { name: "Decoded" })).toBeInTheDocument();
-    expect(findScriptDecoders).toHaveBeenCalledWith("POST", session.url);
+    expect(findScriptDecoders).toHaveBeenCalledWith("POST", session.url, "default");
   });
 
   it("hides the Decoded tab without a matching decoder", async () => {

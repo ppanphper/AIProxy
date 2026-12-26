@@ -273,7 +273,7 @@ Rewrite 规则实现机制：
 - 脚本运行默认 `fail-open`，异常、超时或结果非法只记录 trace，不中断正常代理链
 - 脚本日志与提取结果通过 `script_runs / script_run_entries` 落库，并在 Session Inspector 的 `Automation` 标签页懒加载展示
 - `Automation` 标签页同时展示 Rewrite trace 与 Script trace；Rewrite trace 优先展示结构化 diff，Script trace 展示日志、提取结果和错误
-- 解码 hook（`decodeRequest / decodeResponse`）不进入代理链：只导出解码 hook 的规则不参与请求 / 响应处理。Inspector 的 `Decoded` 标签通过 `find_script_decoders` 匹配规则、`decode_session_body` 在桌面端阻塞线程池中对已捕获的消息体执行 hook（`proxy-core::script_decoders_for` 与代理链共用匹配逻辑，`rule-engine::execute_decode_hook` 执行），结果不落库、按需重算
+- 解码 hook（`decodeRequest / decodeResponse`）不进入代理链：只导出解码 hook 的规则不参与请求 / 响应处理。Inspector 的 `Decoded` 标签通过 `find_script_decoders` 匹配规则、`decode_session_body` 在桌面端阻塞线程池中对已捕获的消息体执行 hook，两者都按请求指定的 workspace 选规则，不跟随后端当前的活动 workspace（`proxy-core::script_decoders_for` 与代理链共用匹配逻辑，`rule-engine::execute_decode_hook` 执行），结果不落库、按需重算
 
 QuickJS 沙箱资源限制：
 

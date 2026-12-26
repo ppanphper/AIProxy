@@ -18,6 +18,9 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 pub struct FindScriptDecodersInput {
     pub method: String,
     pub url: String,
+    /// Workspace whose rules to match. The inspector keys its cache by it, so
+    /// this must not follow the active workspace, which can change mid-flight.
+    pub workspace_id: String,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -39,6 +42,8 @@ pub struct ScriptDecodersOutput {
 pub struct DecodeSessionBodyInput {
     pub session_id: String,
     pub stage: ScriptTraceStage,
+    /// Workspace whose rules decode the body; see [`FindScriptDecodersInput`].
+    pub workspace_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,13 +57,6 @@ pub struct ScriptDecodeOutput {
     pub entries: Vec<ScriptRunEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoded: Option<ScriptDecodedBody>,
-}
-
-fn active_workspace_id(state: &AppState) -> String {
-    state
-        .read_status()
-        .active_workspace_id
-        .unwrap_or_else(|| "default".to_string())
 }
 
 /// Which decode rule (if any) applies to a message, so the inspector can show
@@ -76,10 +74,10 @@ fn find_script_decoders_impl(
     state: &AppState,
     input: &FindScriptDecodersInput,
 ) -> ScriptDecodersOutput {
-    let workspace_id = active_workspace_id(state);
+    let workspace_id = &input.workspace_id;
     let manager = state.read_script_manager();
     let first_decoder = |stage| {
-        script_decoders_for(&manager, &workspace_id, stage, &input.method, &input.url)
+        script_decoders_for(&manager, workspace_id, stage, &input.method, &input.url)
             .into_iter()
             .next()
             .map(|rule| ScriptDecoderRef {
@@ -117,21 +115,22 @@ fn decode_session_body_impl(
     let Some(detail) = state.read_session_detail(&input.session_id)? else {
         return Err(session_not_found_error(&input.session_id));
     };
-    let workspace_id = active_workspace_id(state);
+    let workspace_id = &input.workspace_id;
     let rules = script_decoders_for(
         &state.read_script_manager(),
-        &workspace_id,
+        workspace_id,
         input.stage,
         &detail.summary.method,
         &detail.summary.url,
     );
-    let payload = build_decode_payload(&detail, &workspace_id, input.stage);
+    let payload = build_decode_payload(&detail, workspace_id, input.stage);
     let output = decode_with_rules(rules, input.stage, payload);
 
     tracing::debug!(
         component = "desktop.script_decode",
         event = "decode_session_body",
         session_id = %input.session_id,
+        workspace_id = %workspace_id,
         stage = ?input.stage,
         rule_id = output.as_ref().map_or("", |o| o.rule_id.as_str()),
         outcome = ?output.as_ref().map(|o| &o.outcome),
