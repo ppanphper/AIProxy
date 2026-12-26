@@ -134,6 +134,7 @@ fn response_script_matches(
         let rule = &compiled.rule;
         rule.enabled
             && rule.workspace_id == workspace_id
+            && rule.entrypoints.has_proxy_hook()
             && rule_stage_matches(&rule.r#match.stage, "response")
             && method_matches(&rule.r#match.methods, &request.method)
             && match rule.r#match.match_type.as_deref() {
