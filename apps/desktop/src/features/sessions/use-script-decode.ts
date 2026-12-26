@@ -4,8 +4,7 @@ import {
   type ScriptDecodeResult,
   type SessionSummary,
 } from "@aiproxy/shared-types";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import { PROXY_STATUS_QUERY_KEY } from "@/features/proxy-status/use-proxy-status";
 import { SCRIPT_RULES_QUERY_KEY } from "@/lib/workspace-query-keys";
@@ -22,38 +21,21 @@ export type ScriptDecodeData = {
   view: DecodedBodyView | null;
 };
 
-// Both keys sit under the rules center's ["script-rules", workspaceId] prefix
-// (the backend matches decoders in the active workspace), so saving, toggling
-// or deleting a script rule (which invalidates that prefix) re-resolves
-// decoders and re-runs open decodes with the new code.
+// Both keys sit under the rules center's ["script-rules", workspaceId] prefix,
+// so saving, toggling or deleting a script rule (which invalidates that prefix)
+// re-resolves decoders and re-runs open decodes with the new code. Both calls
+// pass the same workspaceId, so a result always belongs to the workspace in its
+// key even when the active workspace changes while it runs.
 
 /** Active workspace from the proxy-status cache the app shell already polls (no extra poll). */
 function useActiveWorkspaceIdFromCache(): string {
-  const queryClient = useQueryClient();
   const { data } = useQuery<ProxyStatus>({
     enabled: false,
     // Disabled, so this observer only reads the cache; TanStack Query still wants a queryFn.
     queryFn: () => getBootstrapStatus(),
     queryKey: PROXY_STATUS_QUERY_KEY,
   });
-  const workspaceId = data?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID;
-  const previousWorkspaceId = useRef(workspaceId);
-
-  useEffect(() => {
-    const left = previousWorkspaceId.current;
-    previousWorkspaceId.current = workspaceId;
-    if (left === workspaceId) return;
-    // The backend switches before this cache does, so calls made under the workspace we left
-    // may have answered for the new one. Drop them; they run again when that workspace returns.
-    for (const kind of ["session-decoders", "session-decode"]) {
-      const queryKey = [...SCRIPT_RULES_QUERY_KEY, left, kind];
-      void queryClient
-        .cancelQueries({ queryKey })
-        .then(() => queryClient.invalidateQueries({ queryKey, refetchType: "none" }));
-    }
-  }, [queryClient, workspaceId]);
-
-  return workspaceId;
+  return data?.activeWorkspaceId ?? DEFAULT_WORKSPACE_ID;
 }
 
 /** Which script rule (if any) can decode this session's request / response. */
@@ -64,7 +46,7 @@ export function useScriptDecoders(session: SessionSummary) {
   const decodable = !getImportedSessionDetail(session.id) && !isWebSocketSession(session);
   return useQuery({
     enabled: decodable,
-    queryFn: () => findScriptDecoders(session.method, session.url),
+    queryFn: () => findScriptDecoders(session.method, session.url, workspaceId),
     queryKey: [
       ...SCRIPT_RULES_QUERY_KEY,
       workspaceId,
@@ -92,7 +74,7 @@ export function useScriptDecode(
   return useQuery({
     enabled: decoderRuleId !== null,
     queryFn: async (): Promise<ScriptDecodeData | null> => {
-      const result = await decodeSessionBody(session.id, stage);
+      const result = await decodeSessionBody(session.id, stage, workspaceId);
       if (!result) return null;
       return { result, view: result.decoded ? resolveDecodedBodyView(result.decoded) : null };
     },
